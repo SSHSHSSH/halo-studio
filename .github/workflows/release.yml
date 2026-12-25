@@ -25,13 +25,13 @@ jobs:
       - name: Build release APK
         run: gradle --no-daemon assembleRelease
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk HaloAdmin-v0.2.0.apk
+        run: cp app/build/outputs/apk/release/app-release.apk HaloAdmin-v0.2.1.apk
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0
-          name: Halo 管理 v0.2.0
+          tag_name: v0.2.1
+          name: Halo 管理 v0.2.1
           body: |
-            首个公开发布。双模式编辑器（富文本 / Markdown）、草稿自动保存、分类标签选择、图片插入、多站点切换、液态玻璃底栏三档、指纹登录。
+            底栏真 iPhone 比例、文章设置新建分类/标签、发布可最小化（后台发布+进度胶囊）、本地草稿合并去重、通用版无预填域名。
             非官方第三方客户端，打开后添加自己的 Halo 博客地址并用管理员账号登录。
-          files: HaloAdmin-v0.2.0.apk
+          files: HaloAdmin-v0.2.1.apk
