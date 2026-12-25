@@ -8,6 +8,7 @@ import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.CancellationSignal
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -92,6 +93,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val store = Store(this)
+        // Collapse duplicate local drafts saved by older versions;
+        // saved sites and login sessions are untouched by the upgrade.
+        store.dedupeDrafts()
         setContent { HaloTheme { App(store, this) } }
     }
 
@@ -123,7 +127,8 @@ enum class Tab(val label: String, val icon: ImageVector) {
 @Composable
 fun App(store: Store, activity: MainActivity) {
     val scope = rememberCoroutineScope()
-    var sites by remember { mutableStateOf(store.sites()) }
+    // Only real saved sites; a blank-url placeholder never reaches the UI.
+    var sites by remember { mutableStateOf(store.sites().filter { it.url.isNotBlank() }) }
     var site by remember {
         mutableStateOf(
             sites.firstOrNull { it.url == store.currentSiteUrl } ?: sites.firstOrNull()
@@ -194,7 +199,7 @@ fun App(store: Store, activity: MainActivity) {
     if (cookie == null) {
         LoginScreen(store, sites, site,
             onSiteChange = { site = it; store.currentSiteUrl = it.url; cookie = store.session(it.url) },
-            onSitesChanged = { sites = store.sites() },
+            onSitesChanged = { sites = store.sites().filter { it.url.isNotBlank() } },
             onLoggedIn = { c -> cookie = c; unlocked = true })
         return
     }
@@ -216,7 +221,8 @@ fun App(store: Store, activity: MainActivity) {
     if (editing != null) {
         EditorScreen(store, site, cookie!!, editing!!.first, editing!!.second,
             onClose = { editing = null; refreshKey++ },
-            onDone = { msg -> editing = null; notice = msg; refreshKey++ })
+            onDone = { msg -> editing = null; notice = msg; refreshKey++ },
+            onMinimize = { editing = null; refreshKey++ })
         return
     }
 
@@ -278,12 +284,60 @@ fun App(store: Store, activity: MainActivity) {
                 Text(notice!!, fontSize = 15.sp)
             }
         }
+        PublishPill(Modifier.align(Alignment.BottomCenter).padding(bottom = 92.dp))
         GlassTabBar(tab, { tab = it }, glassLevel, backdrop, Modifier.align(Alignment.BottomCenter))
         if (showSwitcher) {
             SitePickerSheet(store, sites, site,
                 onDismiss = { showSwitcher = false },
                 onPick = { switchTo(it) },
-                onSitesChanged = { sites = store.sites() })
+                onSitesChanged = { sites = store.sites().filter { it.url.isNotBlank() } })
+        }
+    }
+}
+
+/** Floating publish progress pill (functional layer above the tab bar):
+ *  spinner while publishing in the background, check on success, error with
+ *  retry on failure. Feedback in the interface, not an alert. */
+@Composable
+fun PublishPill(modifier: Modifier = Modifier) {
+    val state = PublishCenter.state
+    if (state is PublishCenter.State.Idle) return
+    val dark = isSystemInDarkTheme()
+    Row(
+        modifier.padding(horizontal = 20.dp)
+            .shadow(16.dp, CircleShape)
+            .clip(CircleShape)
+            .background(if (dark) Color(0xFF2C2C2E) else Color.White)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), CircleShape)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        when (state) {
+            is PublishCenter.State.Running -> {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(state.label, fontSize = 15.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            }
+            is PublishCenter.State.Done -> {
+                Icon(Icons.Filled.CheckCircle, null, Modifier.size(20.dp), tint = Color(0xFF34C759))
+                Spacer(Modifier.width(10.dp))
+                Text(state.label, fontSize = 15.sp)
+            }
+            is PublishCenter.State.Failed -> {
+                Icon(Icons.Filled.Error, null, Modifier.size(20.dp),
+                    tint = MaterialTheme.colorScheme.error)
+                Spacer(Modifier.width(10.dp))
+                Text(state.label, fontSize = 15.sp, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Spacer(Modifier.width(8.dp))
+                TextButton(onClick = { PublishCenter.retry() }) { Text("重试", fontSize = 15.sp) }
+                IconButton(onClick = { PublishCenter.dismiss() }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Close, "关闭", Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            PublishCenter.State.Idle -> Unit
         }
     }
 }
@@ -299,13 +353,16 @@ fun GlassTabBar(current: Tab, onSelect: (Tab) -> Unit, glassLevel: Int,
     // Levels: 0 none = opaque surface, 1 standard = regular glass,
     // 2 extreme = clearer glass, stronger lens + chromatic aberration.
     val dark = isSystemInDarkTheme()
-    val shape = RoundedCornerShape(28.dp)
+    // True iPhone floating tab bar proportions (iOS 26 / HIG tab-bars):
+    // a flat full-pill capsule, ~56dp tall, selected item is an elongated
+    // capsule wrapping icon + label. Glass only on this functional layer.
+    val shape = RoundedCornerShape(percent = 50)
     val containerColor = when {
         glassLevel == 0 -> if (dark) Color(0xFF1C1C1E) else Color.White
         dark -> Color(0xFF121212).copy(alpha = if (glassLevel == 2) 0.28f else 0.42f)
         else -> Color(0xFFFAFAFA).copy(alpha = if (glassLevel == 2) 0.30f else 0.45f)
     }
-    var barModifier = modifier.padding(horizontal = 16.dp, vertical = 20.dp)
+    var barModifier = modifier.padding(horizontal = 14.dp, vertical = 14.dp)
     barModifier = if (glassLevel == 0) {
         barModifier.shadow(18.dp, shape).clip(shape).background(containerColor)
             .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), shape)
@@ -329,57 +386,74 @@ fun GlassTabBar(current: Tab, onSelect: (Tab) -> Unit, glassLevel: Int,
             onDrawSurface = { drawRect(containerColor) }
         )
     }
-    Row(barModifier.padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly) {
-        Tab.entries.forEach { t ->
-            val selected = t == current
-            var pillModifier = Modifier.weight(1f).heightIn(min = 52.dp)
-            pillModifier = when {
-                selected && glassLevel > 0 -> pillModifier.drawBackdrop(
-                    backdrop = backdrop,
-                    shape = { RoundedCornerShape(22.dp) },
-                    effects = {
-                        vibrancy()
-                        lens(
-                            if (glassLevel == 2) 14f.dp.toPx() else 10f.dp.toPx(),
-                            if (glassLevel == 2) 20f.dp.toPx() else 14f.dp.toPx(),
-                            chromaticAberration = glassLevel == 2
-                        )
-                    },
-                    highlight = { Highlight.Default.copy(alpha = 0.9f) },
-                    shadow = { Shadow(alpha = 0.5f) },
-                    onDrawSurface = {
-                        drawRect(if (dark) Color.White.copy(0.12f) else Color.Black.copy(0.07f))
-                    }
-                )
-                selected -> pillModifier.clip(RoundedCornerShape(22.dp))
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
-                else -> pillModifier.clip(RoundedCornerShape(22.dp))
-            }
-            Column(
-                pillModifier.clickable { onSelect(t) }.padding(vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Icon(t.icon, t.label, Modifier.size(24.dp),
-                    tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(t.label, fontSize = 11.sp,
-                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+    // Selected item is one elongated capsule under the items, wrapping
+    // icon + label (iPhone tab bar proportions).
+    val selectedIndex = Tab.entries.indexOf(current)
+    BoxWithConstraints(barModifier.padding(horizontal = 5.dp, vertical = 4.dp)) {
+        val itemWidth = maxWidth / Tab.entries.size
+        var capsuleModifier: Modifier = Modifier
+            .offset(x = itemWidth * selectedIndex)
+            .width(itemWidth)
+            .height(48.dp)
+        capsuleModifier = if (glassLevel > 0) {
+            capsuleModifier.drawBackdrop(
+                backdrop = backdrop,
+                shape = { RoundedCornerShape(percent = 50) },
+                effects = {
+                    vibrancy()
+                    lens(
+                        if (glassLevel == 2) 14f.dp.toPx() else 10f.dp.toPx(),
+                        if (glassLevel == 2) 20f.dp.toPx() else 14f.dp.toPx(),
+                        chromaticAberration = glassLevel == 2
+                    )
+                },
+                highlight = { Highlight.Default.copy(alpha = 0.9f) },
+                shadow = { Shadow(alpha = 0.5f) },
+                onDrawSurface = {
+                    drawRect(if (dark) Color.White.copy(0.12f) else Color.Black.copy(0.07f))
+                }
+            )
+        } else {
+            capsuleModifier.clip(RoundedCornerShape(percent = 50))
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+        }
+        Box(capsuleModifier)
+        Row(horizontalArrangement = Arrangement.SpaceEvenly) {
+            Tab.entries.forEach { t ->
+                val selected = t == current
+                val tint = if (selected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                Column(
+                    Modifier.weight(1f).height(48.dp)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .clickable { onSelect(t) }
+                        .padding(vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(t.icon, t.label, Modifier.size(22.dp), tint = tint)
+                    Text(t.label, fontSize = 10.sp, lineHeight = 12.sp,
+                        color = tint,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                }
             }
         }
     }
 }
-
 @Composable
 fun SiteAvatar(base: String, size: Int = 52) {
     var bmp by remember(base) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
     LaunchedEffect(base) {
         bmp = withContext(Dispatchers.IO) {
-            try {
-                val c = URL(HaloApi.faviconUrl(base)).openConnection()
-                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) HaloAdmin/0.1")
-                BitmapFactory.decodeStream(c.getInputStream())?.asImageBitmap()
-            } catch (e: Exception) { null }
+            var result: androidx.compose.ui.graphics.ImageBitmap? = null
+            for (url in HaloApi.faviconUrls(base)) {
+                result = try {
+                    val c = URL(url).openConnection()
+                    c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) HaloAdmin/0.1")
+                    BitmapFactory.decodeStream(c.getInputStream())?.asImageBitmap()
+                } catch (e: Exception) { null }
+                if (result != null) break
+            }
+            result
         }
     }
     Box(
@@ -406,7 +480,6 @@ fun LoginScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var showPicker by remember { mutableStateOf(false) }
     var passwordVisible by remember { mutableStateOf(false) }
-
     BoxWithConstraints(
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
             .imePadding().verticalScroll(rememberScrollState())
@@ -629,7 +702,7 @@ fun HomeScreen(site: Site, cookie: String, refreshKey: Int, onWrite: () -> Unit,
         try { data = HaloApi.overview(site.url, cookie) }
         catch (e: Exception) { error = e.message }
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 116.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item { LargeTitle(site.name.ifBlank { "首页" }, site.url.removePrefix("https://")) }
         item {
             if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error,
@@ -708,13 +781,16 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 onOpenDraft: (LocalDraft) -> Unit) {
     var posts by remember { mutableStateOf<List<PostItem>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    // Local drafts are merged into the list as cards in the same style
+    // (orange 本地草稿 badge, tap to continue, trash to delete); the store
+    // keeps one draft per article so duplicates do not pile up.
     var drafts by remember { mutableStateOf(store.drafts(site.url)) }
     LaunchedEffect(site.url, refreshKey) {
         drafts = store.drafts(site.url)
         try { posts = HaloApi.posts(site.url, cookie, 1, 50).second }
         catch (e: Exception) { error = e.message }
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 116.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { LargeTitle("文章") }
@@ -725,38 +801,38 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 }
             }
         }
-        if (drafts.isNotEmpty()) {
-            item {
-                Text("本地草稿", fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
-            }
-            items(drafts) { draft ->
-                Column(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .clickable { onOpenDraft(draft) }.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(draft.title.ifBlank { "无标题草稿" }, fontSize = 17.sp,
-                            fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        IconButton(onClick = {
-                            store.deleteDraft(draft.id); drafts = store.drafts(site.url)
-                        }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Outlined.DeleteOutline, "删除草稿", Modifier.size(20.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+        // Local drafts, merged into the list (same card style).
+        items(drafts) { draft ->
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .clickable { onOpenDraft(draft) }.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(draft.title.ifBlank { "无标题草稿" }, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("本地草稿", fontSize = 12.sp, color = Color(0xFFFF9500),
+                        modifier = Modifier.clip(CircleShape)
+                            .background(Color(0xFFFF9500).copy(alpha = 0.14f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp))
+                    IconButton(onClick = {
+                        store.deleteDraft(draft.id); drafts = store.drafts(site.url)
+                    }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Outlined.DeleteOutline, "删除草稿", Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Text(
-                        java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
-                            .format(java.util.Date(draft.updatedAt)) + " 自动保存",
-                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            }
-            item {
-                Text("全部文章", fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+                if (draft.markdown.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(draft.markdown.replace(Regex("[#>*`-]"), "").trim(), fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+                        .format(java.util.Date(draft.updatedAt)) + " 未发布 · 自动保存 · 点开接着写",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         item {
@@ -766,7 +842,7 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 posts == null -> Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) {
                     CircularProgressIndicator()
                 }
-                posts!!.isEmpty() -> Text("还没有文章，点首页「写文章」开始第一篇。",
+                posts!!.isEmpty() && drafts.isEmpty() -> Text("还没有文章，点右上角写文章开始第一篇。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 20.dp))
             }
@@ -793,7 +869,7 @@ fun Placeholder(title: String, hint: String, icon: ImageVector) {
 fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int,
     onGlassLevel: (Int) -> Unit, onLogout: () -> Unit, onSwitchSite: () -> Unit) {
     var fingerprint by remember { mutableStateOf(store.fingerprintEnabled) }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 116.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item { LargeTitle("更多") }
         item {
             Column(Modifier.padding(horizontal = 20.dp)) {
