@@ -1,0 +1,35 @@
+name: Build and Release APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-37" "build-tools;37.0.0" || sdkmanager --list | grep -E "platforms;android-3[567]" | tail -5
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.3'
+      - name: Build release APK
+        run: gradle --no-daemon assembleRelease
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk HaloAdmin-v0.2.0.apk
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.2.0
+          name: Halo 管理 v0.2.0
+          body: |
+            首个公开发布。双模式编辑器（富文本 / Markdown）、草稿自动保存、分类标签选择、图片插入、多站点切换、液态玻璃底栏三档、指纹登录。
+            非官方第三方客户端，打开后添加自己的 Halo 博客地址并用管理员账号登录。
+          files: HaloAdmin-v0.2.0.apk
