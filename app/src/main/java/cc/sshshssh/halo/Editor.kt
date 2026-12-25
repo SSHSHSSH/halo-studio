@@ -1,0 +1,627 @@
+package cc.sshshssh.halo
+
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mohamedrejeb.richeditor.model.HeadingStyle
+import com.mohamedrejeb.richeditor.model.RichTextState
+import com.mohamedrejeb.richeditor.model.rememberRichTextState
+import com.mohamedrejeb.richeditor.ui.BasicRichTextEditor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+// Editor design (apple-design review): Notes-like content layer (opaque grouped
+// background, 17sp body / 28sp title, monochrome controls, accent only for the
+// selected segment, active format state and the single prominent Publish
+// action); formatting toolbar is a floating functional layer above the
+// keyboard with 44dp targets; settings live in a sheet, not on the canvas.
+
+enum class EditorMode { Rich, Markdown }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditorScreen(
+    store: Store, site: Site, cookie: String,
+    detail: PostDetail?, localDraft: LocalDraft?,
+    onClose: () -> Unit, onDone: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val dark = isSystemInDarkTheme()
+    val accent = MaterialTheme.colorScheme.primary
+
+    val draftId = remember { localDraft?.id ?: UUID.randomUUID().toString() }
+    var title by remember { mutableStateOf(localDraft?.title ?: detail?.title ?: "") }
+    var slug by remember {
+        mutableStateOf(localDraft?.slug ?: detail?.slug ?: "")
+    }
+    var mode by remember {
+        mutableStateOf(
+            when {
+                localDraft != null -> if (localDraft.mode == "rich") EditorMode.Rich else EditorMode.Markdown
+                detail?.rawType?.contains("markdown", true) == true -> EditorMode.Markdown
+                else -> EditorMode.Rich
+            }
+        )
+    }
+    val initialMarkdown = remember {
+        when {
+            localDraft != null -> localDraft.markdown
+            detail == null -> ""
+            detail.rawType.contains("markdown", true) -> detail.raw
+            else -> RichTextState().setHtml(detail.content.ifBlank { detail.raw }).toMarkdown()
+        }
+    }
+    var mdValue by remember { mutableStateOf(TextFieldValue(initialMarkdown)) }
+    val richState = rememberRichTextState()
+    var richReady by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (initialMarkdown.isNotBlank()) richState.setMarkdown(initialMarkdown)
+        richState.config.linkColor = accent
+        richState.config.codeSpanBackgroundColor =
+            if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA)
+        richState.config.codeBlockBackgroundColor =
+            if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7)
+        richReady = true
+    }
+
+    var categories by remember { mutableStateOf<List<Taxon>>(emptyList()) }
+    var tags by remember { mutableStateOf<List<Taxon>>(emptyList()) }
+    var selectedCategories by remember {
+        mutableStateOf((localDraft?.categories ?: detail?.categories ?: emptyList()).toSet())
+    }
+    var selectedTags by remember {
+        mutableStateOf((localDraft?.tags ?: detail?.tags ?: emptyList()).toSet())
+    }
+    LaunchedEffect(site.url) {
+        categories = try { HaloApi.categories(site.url, cookie) } catch (e: Exception) { emptyList() }
+        tags = try { HaloApi.tags(site.url, cookie) } catch (e: Exception) { emptyList() }
+    }
+
+    var busy by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var savedLabel by remember { mutableStateOf(if (localDraft != null) "本地草稿" else "") }
+    var showSettings by remember { mutableStateOf(false) }
+    var showLinkDialog by remember { mutableStateOf(false) }
+    var linkUrl by remember { mutableStateOf("") }
+
+    fun currentMarkdown(): String =
+        if (mode == EditorMode.Markdown) mdValue.text else richState.toMarkdown()
+
+    fun switchMode(target: EditorMode) {
+        if (target == mode) return
+        if (target == EditorMode.Markdown) {
+            mdValue = TextFieldValue(richState.toMarkdown())
+        } else {
+            richState.setMarkdown(mdValue.text)
+        }
+        mode = target
+    }
+
+    // Local autosave: debounce edits, persist per site; restored from draft box.
+    LaunchedEffect(Unit) {
+        snapshotFlow {
+            Triple(title, mode, if (mode == EditorMode.Markdown) mdValue.text
+                else richState.annotatedString.text)
+        }.collectLatest { (t, m, _) ->
+            delay(700)
+            val md = currentMarkdown()
+            if (t.isBlank() && md.isBlank()) return@collectLatest
+            store.saveDraft(
+                LocalDraft(
+                    id = draftId, siteUrl = site.url, postName = detail?.name,
+                    title = t, slug = slug, markdown = md,
+                    mode = if (m == EditorMode.Rich) "rich" else "markdown",
+                    categories = selectedCategories.toList(), tags = selectedTags.toList(),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            savedLabel = "已自动保存 " +
+                SimpleDateFormat("HH:mm", Locale.CHINA).format(Date())
+        }
+    }
+
+    fun effectiveSlug(): String {
+        val s = slug.trim().lowercase()
+            .replace(Regex("[^a-z0-9\\-_]"), "-").trim('-')
+        if (s.isNotBlank()) return s
+        return "post-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.CHINA).format(Date())
+    }
+
+    fun save(publish: Boolean) {
+        if (title.isBlank()) { error = "先写个标题吧"; return }
+        busy = if (publish) "发布中…" else "保存中…"; error = null
+        scope.launch {
+            try {
+                val md = currentMarkdown()
+                val (raw, content, rawType) = if (mode == EditorMode.Markdown) {
+                    Triple(md, RichTextState().setMarkdown(md).toHtml(), "markdown")
+                } else {
+                    val html = richState.toHtml()
+                    Triple(html, html, "html")
+                }
+                val name = HaloApi.savePost(
+                    site.url, cookie, detail, title.trim(), effectiveSlug(),
+                    selectedCategories.toList(), selectedTags.toList(), raw, content, rawType
+                )
+                if (publish) HaloApi.publishPost(site.url, cookie, name)
+                store.deleteDraft(draftId)
+                onDone(if (publish) "文章已发布" else "草稿已保存到博客")
+            } catch (e: Exception) {
+                error = e.message ?: "保存失败"
+            }
+            busy = null
+        }
+    }
+
+    fun unpublish() {
+        val name = detail?.name ?: return
+        busy = "处理中…"; error = null
+        scope.launch {
+            try {
+                HaloApi.unpublishPost(site.url, cookie, name)
+                onDone("已取消发布，文章回到草稿")
+            } catch (e: Exception) { error = e.message ?: "操作失败" }
+            busy = null
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = "图片上传中…"; error = null
+        scope.launch {
+            try {
+                val (fileName, mime, bytes) = withContext(Dispatchers.IO) {
+                    val resolver = context.contentResolver
+                    var name = "image.jpg"
+                    resolver.query(uri, null, null, null, null)?.use { c ->
+                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && c.moveToFirst()) name = c.getString(idx) ?: name
+                    }
+                    val type = resolver.getType(uri) ?: "image/jpeg"
+                    val data = resolver.openInputStream(uri)?.readBytes()
+                        ?: throw ApiException("读不到这张图片")
+                    Triple(name, type, data)
+                }
+                val url = HaloApi.uploadImage(site.url, cookie, fileName, mime, bytes)
+                if (mode == EditorMode.Markdown) {
+                    mdValue = insertAtCursor(mdValue, "\n![]($url)\n")
+                } else {
+                    richState.insertHtmlAfterSelection("<p><img src=\"$url\" alt=\"\" /></p>")
+                }
+            } catch (e: Exception) {
+                error = e.message ?: "图片上传失败"
+            }
+            busy = null
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding().imePadding()
+    ) {
+        // Top bar: back + autosave status | settings + prominent publish.
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Filled.ArrowBackIosNew, "返回", Modifier.size(20.dp))
+            }
+            Text(
+                when {
+                    busy != null -> busy!!
+                    savedLabel.isNotBlank() -> savedLabel
+                    detail != null -> if (detail.phase == "PUBLISHED") "已发布" else "草稿"
+                    else -> "新文章"
+                },
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = { showSettings = true }, modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Outlined.Tune, "文章设置", Modifier.size(22.dp))
+            }
+            Button(
+                onClick = { save(publish = true) }, enabled = busy == null,
+                shape = CircleShape, contentPadding = PaddingValues(horizontal = 18.dp),
+                modifier = Modifier.height(38.dp)
+            ) { Text("发布", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+        }
+
+        // Apple segmented control: 富文本 | Markdown
+        Row(
+            Modifier.padding(horizontal = 20.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(2.dp)
+        ) {
+            listOf(EditorMode.Rich to "富文本", EditorMode.Markdown to "Markdown").forEach { (m, label) ->
+                val selected = mode == m
+                Box(
+                    Modifier.weight(1f).height(34.dp)
+                        .then(if (selected) Modifier.shadow(2.dp, RoundedCornerShape(8.dp)) else Modifier)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) MaterialTheme.colorScheme.surface else Color.Transparent)
+                        .clickable { switchMode(m) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(label, fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = MaterialTheme.colorScheme.onSurface)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+
+        if (error != null) {
+            Text(error!!, color = MaterialTheme.colorScheme.error, fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+        }
+
+        // Canvas: title + body scroll together, Notes-style.
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+        ) {
+            BasicTextField(
+                value = title, onValueChange = { title = it.replace("\n", "") },
+                textStyle = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground, lineHeight = 34.sp),
+                cursorBrush = SolidColor(accent),
+                decorationBox = { inner ->
+                    Box {
+                        if (title.isEmpty()) Text("标题", fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
+                        inner()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp)
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Spacer(Modifier.height(12.dp))
+            if (mode == EditorMode.Rich) {
+                if (richReady) {
+                    BasicRichTextEditor(
+                        state = richState,
+                        textStyle = TextStyle(fontSize = 17.sp, lineHeight = 28.sp,
+                            color = MaterialTheme.colorScheme.onBackground),
+                        cursorBrush = SolidColor(accent),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 420.dp)
+                    )
+                }
+            } else {
+                BasicTextField(
+                    value = mdValue, onValueChange = { mdValue = it },
+                    textStyle = TextStyle(fontSize = 16.sp, lineHeight = 26.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onBackground),
+                    cursorBrush = SolidColor(accent),
+                    decorationBox = { inner ->
+                        Box {
+                            if (mdValue.text.isEmpty()) Text("用 Markdown 写正文…",
+                                fontSize = 16.sp, fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
+                            inner()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 420.dp)
+                )
+            }
+            Spacer(Modifier.height(40.dp))
+        }
+
+        // Formatting toolbar (functional layer above keyboard).
+        EditorToolbar(
+            mode = mode, richState = richState,
+            onMarkdownWrap = { before, after -> mdValue = wrapSelection(mdValue, before, after) },
+            onMarkdownLinePrefix = { prefix -> mdValue = prefixLine(mdValue, prefix) },
+            onImage = { imagePicker.launch("image/*") },
+            onLink = { linkUrl = ""; showLinkDialog = true }
+        )
+    }
+
+    if (showLinkDialog) {
+        AlertDialog(
+            onDismissRequest = { showLinkDialog = false },
+            title = { Text("添加链接") },
+            text = {
+                OutlinedTextField(linkUrl, { linkUrl = it }, singleLine = true,
+                    label = { Text("链接地址") }, placeholder = { Text("https://") },
+                    shape = RoundedCornerShape(12.dp))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val url = linkUrl.trim()
+                    if (url.isNotBlank()) {
+                        if (mode == EditorMode.Markdown) {
+                            mdValue = wrapSelection(mdValue, "[", "]($url)")
+                        } else if (richState.selection.collapsed) {
+                            richState.addLink(url, url)
+                        } else {
+                            richState.addLinkToSelection(url)
+                        }
+                    }
+                    showLinkDialog = false
+                }) { Text("添加") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLinkDialog = false }) { Text("取消") }
+            },
+            shape = RoundedCornerShape(24.dp)
+        )
+    }
+
+    if (showSettings) {
+        ModalBottomSheet(
+            onDismissRequest = { showSettings = false },
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        ) {
+            Column(
+                Modifier.imePadding().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp).padding(bottom = 36.dp)
+            ) {
+                Text("文章设置", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(18.dp))
+                Text("链接别名（slug）", fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    slug, { slug = it }, singleLine = true,
+                    placeholder = { Text("留空自动生成") },
+                    shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(20.dp))
+                Text("分类", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                if (categories.isEmpty()) Text("暂无分类（或加载失败）", fontSize = 15.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                else ChipFlow(categories, selectedCategories) { taxon ->
+                    selectedCategories = selectedCategories.toggle(taxon.name)
+                }
+                Spacer(Modifier.height(20.dp))
+                Text("标签", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                if (tags.isEmpty()) Text("暂无标签（或加载失败）", fontSize = 15.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                else ChipFlow(tags, selectedTags) { taxon ->
+                    selectedTags = selectedTags.toggle(taxon.name)
+                }
+                Spacer(Modifier.height(28.dp))
+                Button(
+                    onClick = { showSettings = false; save(publish = true) },
+                    enabled = busy == null, shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().height(54.dp)
+                ) { Text("发布文章", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { showSettings = false; save(publish = false) },
+                    enabled = busy == null, shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().height(54.dp)
+                ) { Text("存为草稿", fontSize = 17.sp) }
+                if (detail?.phase == "PUBLISHED") {
+                    Spacer(Modifier.height(10.dp))
+                    TextButton(
+                        onClick = { showSettings = false; unpublish() },
+                        modifier = Modifier.fillMaxWidth().height(50.dp)
+                    ) {
+                        Text("取消发布", fontSize = 17.sp,
+                            color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun Set<String>.toggle(item: String): Set<String> =
+    if (item in this) this - item else this + item
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChipFlow(items: List<Taxon>, selected: Set<String>, onToggle: (Taxon) -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items.forEach { taxon ->
+            val on = taxon.name in selected
+            Row(
+                Modifier.heightIn(min = 38.dp).clip(CircleShape)
+                    .background(if (on) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surfaceVariant)
+                    .clickable { onToggle(taxon) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (on) {
+                    Icon(Icons.Filled.Check, null, Modifier.size(16.dp), tint = Color.White)
+                    Spacer(Modifier.width(4.dp))
+                }
+                Text(taxon.displayName, fontSize = 15.sp,
+                    color = if (on) Color.White else MaterialTheme.colorScheme.onSurface)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorToolbar(
+    mode: EditorMode, richState: RichTextState,
+    onMarkdownWrap: (String, String) -> Unit,
+    onMarkdownLinePrefix: (String) -> Unit,
+    onImage: () -> Unit, onLink: () -> Unit
+) {
+    val span = richState.currentSpanStyle
+    val heading = richState.currentHeadingStyle
+    Row(
+        Modifier.fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            .horizontalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ToolButton("H1", null, mode == EditorMode.Rich && heading == HeadingStyle.H1) {
+            if (mode == EditorMode.Rich) richState.setHeadingStyle(
+                if (heading == HeadingStyle.H1) HeadingStyle.Normal else HeadingStyle.H1)
+            else onMarkdownLinePrefix("# ")
+        }
+        ToolButton("H2", null, mode == EditorMode.Rich && heading == HeadingStyle.H2) {
+            if (mode == EditorMode.Rich) richState.setHeadingStyle(
+                if (heading == HeadingStyle.H2) HeadingStyle.Normal else HeadingStyle.H2)
+            else onMarkdownLinePrefix("## ")
+        }
+        ToolDivider()
+        ToolButton(null, Icons.Filled.FormatBold,
+            mode == EditorMode.Rich && span.fontWeight == FontWeight.Bold) {
+            if (mode == EditorMode.Rich)
+                richState.toggleSpanStyle(span.copy(fontWeight = FontWeight.Bold))
+            else onMarkdownWrap("**", "**")
+        }
+        ToolButton(null, Icons.Filled.FormatItalic,
+            mode == EditorMode.Rich && span.fontStyle == FontStyle.Italic) {
+            if (mode == EditorMode.Rich)
+                richState.toggleSpanStyle(span.copy(fontStyle = FontStyle.Italic))
+            else onMarkdownWrap("*", "*")
+        }
+        ToolButton(null, Icons.Filled.FormatUnderlined,
+            mode == EditorMode.Rich && span.textDecoration == TextDecoration.Underline) {
+            if (mode == EditorMode.Rich)
+                richState.toggleSpanStyle(span.copy(textDecoration = TextDecoration.Underline))
+            else onMarkdownWrap("<u>", "</u>")
+        }
+        ToolButton(null, Icons.Filled.FormatStrikethrough,
+            mode == EditorMode.Rich && span.textDecoration == TextDecoration.LineThrough) {
+            if (mode == EditorMode.Rich)
+                richState.toggleSpanStyle(span.copy(textDecoration = TextDecoration.LineThrough))
+            else onMarkdownWrap("~~", "~~")
+        }
+        ToolDivider()
+        ToolButton(null, Icons.Filled.FormatListBulleted,
+            mode == EditorMode.Rich && richState.isUnorderedList) {
+            if (mode == EditorMode.Rich) richState.toggleUnorderedList()
+            else onMarkdownLinePrefix("- ")
+        }
+        ToolButton(null, Icons.Filled.FormatListNumbered,
+            mode == EditorMode.Rich && richState.isOrderedList) {
+            if (mode == EditorMode.Rich) richState.toggleOrderedList()
+            else onMarkdownLinePrefix("1. ")
+        }
+        ToolButton(null, Icons.Filled.FormatQuote, false) {
+            if (mode == EditorMode.Rich)
+                richState.insertHtmlAfterSelection("<blockquote><p>引用</p></blockquote>")
+            else onMarkdownLinePrefix("> ")
+        }
+        ToolButton(null, Icons.Filled.Code, mode == EditorMode.Rich && richState.isCodeSpan) {
+            if (mode == EditorMode.Rich) richState.toggleCodeSpan()
+            else onMarkdownWrap("`", "`")
+        }
+        ToolDivider()
+        ToolButton(null, Icons.Outlined.Link, mode == EditorMode.Rich && richState.selectedLinkUrl != null) { onLink() }
+        ToolButton(null, Icons.Outlined.Image, false) { onImage() }
+        if (mode == EditorMode.Rich) {
+            ToolDivider()
+            ToolButton(null, Icons.Filled.Undo, false, enabled = richState.history.canUndo) {
+                richState.history.undo()
+            }
+            ToolButton(null, Icons.Filled.Redo, false, enabled = richState.history.canRedo) {
+                richState.history.redo()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolButton(
+    label: String?, icon: ImageVector?, active: Boolean,
+    enabled: Boolean = true, onClick: () -> Unit
+) {
+    val tint = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+        active -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Box(
+        Modifier.size(44.dp).clip(RoundedCornerShape(10.dp))
+            .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        else Color.Transparent)
+            .clickable(enabled = enabled) { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        if (icon != null) Icon(icon, label, Modifier.size(22.dp), tint = tint)
+        else Text(label ?: "", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = tint)
+    }
+}
+
+@Composable
+private fun ToolDivider() {
+    Box(Modifier.padding(horizontal = 4.dp).width(0.5.dp).height(24.dp)
+        .background(MaterialTheme.colorScheme.outlineVariant))
+}
+
+// ---- Markdown text helpers ----
+private fun wrapSelection(value: TextFieldValue, before: String, after: String): TextFieldValue {
+    val sel = value.selection
+    val selected = value.text.substring(sel.start, sel.end)
+    val replacement = before + selected + after
+    val newText = value.text.replaceRange(sel.start, sel.end, replacement)
+    val cursor = if (selected.isEmpty()) sel.start + before.length
+        else sel.start + replacement.length
+    return TextFieldValue(newText, TextRange(cursor))
+}
+
+private fun prefixLine(value: TextFieldValue, prefix: String): TextFieldValue {
+    val start = value.selection.start
+    val lineStart = value.text.lastIndexOf('\n', (start - 1).coerceAtLeast(0)) + 1
+    val newText = value.text.replaceRange(lineStart, lineStart, prefix)
+    return TextFieldValue(newText, TextRange(start + prefix.length))
+}
+
+private fun insertAtCursor(value: TextFieldValue, text: String): TextFieldValue {
+    val sel = value.selection
+    val newText = value.text.replaceRange(sel.start, sel.end, text)
+    return TextFieldValue(newText, TextRange(sel.start + text.length))
+}
