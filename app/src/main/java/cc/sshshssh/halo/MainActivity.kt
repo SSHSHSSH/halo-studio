@@ -1,0 +1,885 @@
+package cc.sshshssh.halo
+
+import android.graphics.BitmapFactory
+import android.os.Bundle
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.setContent
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.CancellationSignal
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.activity.ComponentActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.URL
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.shadow.InnerShadow
+import com.kyant.backdrop.shadow.Shadow
+
+// Apple HIG tokens: Large Title 34 / Title2 22 / Headline 17 semibold / Body 17 /
+// Footnote 13 / Caption 12; 44dp touch targets; grouped background + card surfaces;
+// accent systemBlue; liquid glass only on the floating tab bar (functional layer).
+private val AccentLight = Color(0xFF007AFF)
+private val AccentDark = Color(0xFF0A84FF)
+
+@Composable
+fun HaloTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val scheme = if (dark) darkColorScheme(
+        primary = AccentDark, onPrimary = Color.White,
+        background = Color(0xFF000000), surface = Color(0xFF1C1C1E),
+        surfaceVariant = Color(0xFF2C2C2E), onBackground = Color.White, onSurface = Color.White,
+        onSurfaceVariant = Color(0xFFAEAEB2), outlineVariant = Color(0xFF38383A),
+        error = Color(0xFFFF6961), onError = Color.Black
+    ) else lightColorScheme(
+        primary = AccentLight, onPrimary = Color.White,
+        background = Color(0xFFF2F2F7), surface = Color.White,
+        surfaceVariant = Color(0xFFE5E5EA), onBackground = Color.Black, onSurface = Color.Black,
+        onSurfaceVariant = Color(0xFF636366), outlineVariant = Color(0xFFD1D1D6),
+        error = Color(0xFFD70015), onError = Color.White
+    )
+    MaterialTheme(colorScheme = scheme) {
+        Surface(color = scheme.background, contentColor = scheme.onBackground) { content() }
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val store = Store(this)
+        setContent { HaloTheme { App(store, this) } }
+    }
+
+    fun authenticate(onSuccess: () -> Unit, onFail: () -> Unit) {
+        val prompt = BiometricPrompt.Builder(this)
+            .setTitle("解锁 Halo 管理")
+            .setSubtitle("使用指纹验证身份")
+            .setNegativeButton("取消", ContextCompat.getMainExecutor(this)) { _, _ -> onFail() }
+            .build()
+        prompt.authenticate(CancellationSignal(), ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult) = onSuccess()
+                override fun onAuthenticationError(code: Int, msg: CharSequence) = onFail()
+            })
+    }
+
+    fun biometricAvailable(): Boolean =
+        getSystemService(BiometricManager::class.java)
+            ?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+}
+
+enum class Tab(val label: String, val icon: ImageVector) {
+    Home("首页", Icons.Filled.Home), Posts("文章", Icons.Filled.Article),
+    Comments("评论", Icons.Filled.ChatBubble), Files("附件", Icons.Filled.Folder),
+    More("更多", Icons.Filled.MoreHoriz)
+}
+
+@Composable
+fun App(store: Store, activity: MainActivity) {
+    val scope = rememberCoroutineScope()
+    var sites by remember { mutableStateOf(store.sites()) }
+    var site by remember {
+        mutableStateOf(
+            sites.firstOrNull { it.url == store.currentSiteUrl } ?: sites.firstOrNull()
+                ?: Site("", "添加你的博客", "")
+        )
+    }
+    var cookie by remember { mutableStateOf(store.session(site.url)) }
+    var unlocked by remember { mutableStateOf(!(store.fingerprintEnabled && cookie != null)) }
+    var tab by remember { mutableStateOf(Tab.Home) }
+    var glassLevel by remember { mutableIntStateOf(store.glassLevel) }
+    var prompting by remember { mutableStateOf(false) }
+    var coldStartPromptDone by remember { mutableStateOf(false) }
+    var showSwitcher by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<Pair<PostDetail?, LocalDraft?>?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var refreshKey by remember { mutableIntStateOf(0) }
+    // Content layer recorded for the liquid-glass tab bar (Kyant0 backdrop).
+    val backdrop = rememberLayerBackdrop()
+
+    // Switch to a site: reuse its saved encrypted session when present,
+    // only fall through to the login screen for sites never logged in.
+    fun switchTo(target: Site) {
+        site = target
+        store.currentSiteUrl = target.url
+        cookie = store.session(target.url)
+        tab = Tab.Home
+        showSwitcher = false
+    }
+
+    // Fingerprint unlock only on cold start (first open): once unlocked the
+    // app stays unlocked when backgrounded and resumed. Prompt from the
+    // first ON_RESUME so the prompt does not race onResume and fail silently;
+    // cancelling leaves the lock screen with a manual retry button.
+    val cookieState = rememberUpdatedState(cookie)
+    val unlockedState = rememberUpdatedState(unlocked)
+    val promptingState = rememberUpdatedState(prompting)
+    val coldStartPromptDoneState = rememberUpdatedState(coldStartPromptDone)
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                !coldStartPromptDoneState.value && !unlockedState.value &&
+                cookieState.value != null && !promptingState.value
+            ) {
+                coldStartPromptDone = true
+                prompting = true
+                activity.authenticate(
+                    { prompting = false; unlocked = true },
+                    { prompting = false /* stay locked; button retries */ })
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+
+    // Predictive back: from any tab, gesture previews shrinking toward home.
+    var backProgress by remember { mutableFloatStateOf(0f) }
+    PredictiveBackHandler(enabled = cookie != null && unlocked && tab != Tab.Home && editing == null) { flow ->
+        try {
+            flow.collect { backProgress = it.progress }
+            tab = Tab.Home
+        } catch (e: Exception) {
+            // gesture cancelled
+        } finally {
+            backProgress = 0f
+        }
+    }
+
+    if (cookie == null) {
+        LoginScreen(store, sites, site,
+            onSiteChange = { site = it; store.currentSiteUrl = it.url; cookie = store.session(it.url) },
+            onSitesChanged = { sites = store.sites() },
+            onLoggedIn = { c -> cookie = c; unlocked = true })
+        return
+    }
+    if (!unlocked) {
+        Column(
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
+        ) {
+            Icon(Icons.Filled.Fingerprint, null, Modifier.size(56.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(16.dp))
+            Text("已锁定", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(24.dp))
+            Button(onClick = { activity.authenticate({ unlocked = true }, {}) },
+                shape = RoundedCornerShape(14.dp), modifier = Modifier.height(50.dp)) { Text("指纹解锁", fontSize = 17.sp) }
+        }
+        return
+    }
+
+    if (editing != null) {
+        EditorScreen(store, site, cookie!!, editing!!.first, editing!!.second,
+            onClose = { editing = null; refreshKey++ },
+            onDone = { msg -> editing = null; notice = msg; refreshKey++ })
+        return
+    }
+
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        Column(Modifier.fillMaxSize().layerBackdrop(backdrop)
+            .graphicsLayer {
+                val p = backProgress
+                scaleX = 1f - 0.06f * p; scaleY = 1f - 0.06f * p
+                alpha = 1f - 0.25f * p
+                translationX = 48f * p
+            }) {
+            when (tab) {
+                Tab.Home -> HomeScreen(site, cookie!!, refreshKey,
+                    onWrite = { editing = null to null },
+                    onOpenPost = { item ->
+                        scope.launch {
+                            try { editing = HaloApi.postDetail(site.url, cookie!!, item) to null }
+                            catch (e: Exception) { notice = e.message }
+                        }
+                    })
+                Tab.Posts -> PostsScreen(store, site, cookie!!, refreshKey,
+                    onWrite = { editing = null to null },
+                    onOpenPost = { item ->
+                        scope.launch {
+                            try { editing = HaloApi.postDetail(site.url, cookie!!, item) to null }
+                            catch (e: Exception) { notice = e.message }
+                        }
+                    },
+                    onOpenDraft = { draft -> editing = null to draft })
+                Tab.Comments -> Placeholder("评论", "评论审核、回复与删除将在里程碑 3 上线", Icons.Outlined.ChatBubbleOutline)
+                Tab.Files -> Placeholder("附件", "附件浏览、上传与删除将在里程碑 3 上线", Icons.Outlined.FolderOpen)
+                Tab.More -> MoreScreen(store, activity, site, glassLevel,
+                    onGlassLevel = { glassLevel = it; store.glassLevel = it },
+                    onLogout = {
+                        // Only the current site's session is cleared; if another
+                        // site is still logged in, switch straight to it.
+                        store.clearSession(site.url)
+                        val next = sites.firstOrNull { it.url != site.url && store.hasSession(it.url) }
+                        if (next != null) switchTo(next) else cookie = null
+                    },
+                    onSwitchSite = { showSwitcher = true })
+            }
+        }
+        if (notice != null) {
+            Row(
+                Modifier.align(Alignment.TopCenter).statusBarsPadding()
+                    .padding(top = 12.dp, start = 20.dp, end = 20.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        RoundedCornerShape(16.dp))
+                    .clickable { notice = null }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Filled.CheckCircle, null, Modifier.size(20.dp),
+                    tint = Color(0xFF34C759))
+                Spacer(Modifier.width(8.dp))
+                Text(notice!!, fontSize = 15.sp)
+            }
+        }
+        GlassTabBar(tab, { tab = it }, glassLevel, backdrop, Modifier.align(Alignment.BottomCenter))
+        if (showSwitcher) {
+            SitePickerSheet(store, sites, site,
+                onDismiss = { showSwitcher = false },
+                onPick = { switchTo(it) },
+                onSitesChanged = { sites = store.sites() })
+        }
+    }
+}
+
+@Composable
+fun GlassTabBar(current: Tab, onSelect: (Tab) -> Unit, glassLevel: Int,
+                backdrop: Backdrop, modifier: Modifier = Modifier) {
+    // Real Liquid Glass via Kyant0/AndroidLiquidGlass (backdrop): the content
+    // layer is recorded with layerBackdrop and this floating functional layer
+    // refracts it (vibrancy + blur + lens). Per apple-design liquid-glass
+    // guide: glass only here, never in content; labels monochrome with the
+    // accent reserved for the selected tab; targets >= 44dp.
+    // Levels: 0 none = opaque surface, 1 standard = regular glass,
+    // 2 extreme = clearer glass, stronger lens + chromatic aberration.
+    val dark = isSystemInDarkTheme()
+    val shape = RoundedCornerShape(28.dp)
+    val containerColor = when {
+        glassLevel == 0 -> if (dark) Color(0xFF1C1C1E) else Color.White
+        dark -> Color(0xFF121212).copy(alpha = if (glassLevel == 2) 0.28f else 0.42f)
+        else -> Color(0xFFFAFAFA).copy(alpha = if (glassLevel == 2) 0.30f else 0.45f)
+    }
+    var barModifier = modifier.padding(horizontal = 16.dp, vertical = 20.dp)
+    barModifier = if (glassLevel == 0) {
+        barModifier.shadow(18.dp, shape).clip(shape).background(containerColor)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), shape)
+    } else {
+        barModifier.drawBackdrop(
+            backdrop = backdrop,
+            shape = { shape },
+            effects = {
+                vibrancy()
+                if (glassLevel == 2) {
+                    blur(6f.dp.toPx())
+                    lens(28f.dp.toPx(), 36f.dp.toPx(), depthEffect = true, chromaticAberration = true)
+                } else {
+                    blur(10f.dp.toPx())
+                    lens(20f.dp.toPx(), 24f.dp.toPx())
+                }
+            },
+            highlight = { Highlight.Default.copy(alpha = if (glassLevel == 2) 1f else 0.8f) },
+            shadow = { Shadow.Default },
+            innerShadow = if (glassLevel == 2) ({ InnerShadow(radius = 10.dp, alpha = 0.6f) }) else null,
+            onDrawSurface = { drawRect(containerColor) }
+        )
+    }
+    Row(barModifier.padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly) {
+        Tab.entries.forEach { t ->
+            val selected = t == current
+            var pillModifier = Modifier.weight(1f).heightIn(min = 52.dp)
+            pillModifier = when {
+                selected && glassLevel > 0 -> pillModifier.drawBackdrop(
+                    backdrop = backdrop,
+                    shape = { RoundedCornerShape(22.dp) },
+                    effects = {
+                        vibrancy()
+                        lens(
+                            if (glassLevel == 2) 14f.dp.toPx() else 10f.dp.toPx(),
+                            if (glassLevel == 2) 20f.dp.toPx() else 14f.dp.toPx(),
+                            chromaticAberration = glassLevel == 2
+                        )
+                    },
+                    highlight = { Highlight.Default.copy(alpha = 0.9f) },
+                    shadow = { Shadow(alpha = 0.5f) },
+                    onDrawSurface = {
+                        drawRect(if (dark) Color.White.copy(0.12f) else Color.Black.copy(0.07f))
+                    }
+                )
+                selected -> pillModifier.clip(RoundedCornerShape(22.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                else -> pillModifier.clip(RoundedCornerShape(22.dp))
+            }
+            Column(
+                pillModifier.clickable { onSelect(t) }.padding(vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(t.icon, t.label, Modifier.size(24.dp),
+                    tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(t.label, fontSize = 11.sp,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+            }
+        }
+    }
+}
+
+@Composable
+fun SiteAvatar(base: String, size: Int = 52) {
+    var bmp by remember(base) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(base) {
+        bmp = withContext(Dispatchers.IO) {
+            try {
+                val c = URL(HaloApi.faviconUrl(base)).openConnection()
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) HaloAdmin/0.1")
+                BitmapFactory.decodeStream(c.getInputStream())?.asImageBitmap()
+            } catch (e: Exception) { null }
+        }
+    }
+    Box(
+        Modifier.size(size.dp).clip(RoundedCornerShape((size / 4).dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
+        if (bmp != null) Image(bmp!!, null, Modifier.fillMaxSize())
+        else Icon(Icons.Filled.Language, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LoginScreen(
+    store: Store, sites: List<Site>, site: Site,
+    onSiteChange: (Site) -> Unit, onSitesChanged: () -> Unit, onLoggedIn: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var username by remember(site.url) { mutableStateOf(site.username) }
+    var password by remember { mutableStateOf("") }
+    var remember by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var showPicker by remember { mutableStateOf(false) }
+    var passwordVisible by remember { mutableStateOf(false) }
+
+    BoxWithConstraints(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+            .imePadding().verticalScroll(rememberScrollState())
+    ) {
+    Column(
+        Modifier.fillMaxWidth().heightIn(min = maxHeight)
+            .padding(horizontal = 20.dp).statusBarsPadding()
+            .navigationBarsPadding().padding(vertical = 24.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text("Halo 管理", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
+        Text("登录你的博客后台", fontSize = 17.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(28.dp))
+
+        // Site card: tap to open Apple-style bottom sheet picker (no bare URL field here).
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                .background(MaterialTheme.colorScheme.surface).clickable { showPicker = true }
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SiteAvatar(site.url)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(site.name.ifBlank { "我的博客" }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(site.url.removePrefix("https://").removePrefix("http://").ifBlank { "点这里添加博客地址" },
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Icon(Icons.Filled.UnfoldMore, "选择博客", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.height(16.dp))
+
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                .background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp)
+        ) {
+            TextField(username, { username = it }, label = { Text("用户名") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            TextField(password, { password = it }, label = { Text("密码") }, singleLine = true,
+                visualTransformation = if (passwordVisible) VisualTransformation.None
+                    else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { passwordVisible = !passwordVisible },
+                        modifier = Modifier.size(44.dp)) {
+                        Icon(
+                            if (passwordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                            contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { remember = !remember }) {
+            Checkbox(remember, { remember = it })
+            Text("记住账号", fontSize = 15.sp, color = MaterialTheme.colorScheme.onBackground)
+        }
+        if (error != null) {
+            Text(error!!, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+            Spacer(Modifier.height(8.dp))
+        }
+        Button(
+            onClick = {
+                busy = true; error = null
+                scope.launch {
+                    try {
+                        val c = HaloApi.login(site.url, username.trim(), password)
+                        if (remember) store.saveSite(site.copy(username = username.trim()))
+                        store.currentSiteUrl = site.url
+                        store.saveSession(site.url, c)
+                        onSitesChanged(); onLoggedIn(c)
+                    } catch (e: Exception) { error = e.message ?: "登录失败" }
+                    busy = false
+                }
+            },
+            enabled = !busy && site.url.isNotBlank() && username.isNotBlank() && password.isNotEmpty(),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth().height(54.dp)
+        ) {
+            if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Color.White)
+            else Text("登录", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("密码只用于本次登录换取会话，不会保存在手机上。",
+            fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    }
+
+    if (showPicker) {
+        SitePickerSheet(store, sites, site,
+            onDismiss = { showPicker = false },
+            onPick = { onSiteChange(it); showPicker = false },
+            onSitesChanged = onSitesChanged)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SitePickerSheet(
+    store: Store, sites: List<Site>, current: Site,
+    onDismiss: () -> Unit, onPick: (Site) -> Unit, onSitesChanged: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var adding by remember { mutableStateOf(false) }
+    var address by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val all = (listOf(current) + sites).distinctBy { it.url }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        Column(Modifier.imePadding().verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp).padding(bottom = 36.dp)) {
+            Text("选择博客", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(16.dp))
+            Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                all.forEachIndexed { i, s ->
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable { onPick(s) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SiteAvatar(s.url, 44)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(s.name.ifBlank { "我的博客" }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                            Text(s.url.removePrefix("https://"), fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        val loggedIn = store.hasSession(s.url)
+                        Text(if (loggedIn) "已登录" else "未登录", fontSize = 12.sp,
+                            color = if (loggedIn) Color(0xFF34C759)
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.clip(CircleShape)
+                                .background((if (loggedIn) Color(0xFF34C759)
+                                             else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    .copy(alpha = 0.14f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp))
+                        Spacer(Modifier.width(8.dp))
+                        if (s.url == current.url)
+                            Icon(Icons.Filled.Check, "当前", tint = MaterialTheme.colorScheme.primary)
+                    }
+                    if (i < all.lastIndex)
+                        HorizontalDivider(Modifier.padding(start = 72.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            if (!adding) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(20.dp))
+                        .background(MaterialTheme.colorScheme.surface).clickable { adding = true }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Filled.AddCircle, null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(12.dp))
+                    Text("添加新博客", fontSize = 17.sp, color = MaterialTheme.colorScheme.primary)
+                }
+            } else {
+                Column(Modifier.clip(RoundedCornerShape(20.dp))
+                    .background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+                    Text("博客地址", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextField(address, { address = it }, singleLine = true,
+                        placeholder = { Text("例如 blog.example.com") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent))
+                    if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            busy = true; error = null
+                            scope.launch {
+                                try {
+                                    val probed = HaloApi.probeSite(HaloApi.normalize(address))
+                                    store.saveSite(probed); onSitesChanged(); onPick(probed)
+                                } catch (e: Exception) { error = e.message ?: "校验失败" }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && address.isNotBlank(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(50.dp)
+                    ) {
+                        if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White)
+                        else Text("校验并添加", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun LargeTitle(title: String, subtitle: String? = null) {
+    Column(Modifier.padding(horizontal = 20.dp).statusBarsPadding().padding(top = 12.dp, bottom = 8.dp)) {
+        Text(title, fontSize = 34.sp, fontWeight = FontWeight.Bold)
+        if (subtitle != null) Text(subtitle, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+fun HomeScreen(site: Site, cookie: String, refreshKey: Int, onWrite: () -> Unit,
+               onOpenPost: (PostItem) -> Unit) {
+    var data by remember { mutableStateOf<Overview?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(site.url, refreshKey) {
+        try { data = HaloApi.overview(site.url, cookie) }
+        catch (e: Exception) { error = e.message }
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 116.dp)) {
+        item { LargeTitle(site.name.ifBlank { "首页" }, site.url.removePrefix("https://")) }
+        item {
+            if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 20.dp))
+            else if (data == null) Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
+        data?.let { d ->
+            item {
+                Column(Modifier.padding(horizontal = 20.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        StatCard("文章", d.posts, Icons.Outlined.Article, Modifier.weight(1f))
+                        StatCard("评论", d.comments, Icons.Outlined.ChatBubbleOutline, Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        StatCard("附件", d.attachments, Icons.Outlined.FolderOpen, Modifier.weight(1f))
+                        StatCard("访问", d.visits, Icons.Outlined.Visibility, Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Button(onClick = onWrite, shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth().height(54.dp)) {
+                        Icon(Icons.Filled.Edit, null); Spacer(Modifier.width(8.dp))
+                        Text("写文章", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.height(24.dp))
+                    Text("最近文章", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+            items(d.recent) { PostRow(it) { onOpenPost(it) } }
+        }
+    }
+}
+
+@Composable
+fun StatCard(label: String, value: Int, icon: ImageVector, modifier: Modifier = Modifier) {
+    Column(modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface).padding(16.dp)) {
+        Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.height(10.dp))
+        Text(value.toString(), fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Text(label, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+fun PostRow(post: PostItem, onClick: () -> Unit = {}) {
+    Column(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth()
+        .clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)
+        .clickable { onClick() }.padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(post.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val published = post.phase == "PUBLISHED"
+            Text(if (published) "已发布" else "草稿", fontSize = 12.sp,
+                color = if (published) Color(0xFF34C759) else Color(0xFFFF9500),
+                modifier = Modifier.clip(CircleShape)
+                    .background((if (published) Color(0xFF34C759) else Color(0xFFFF9500)).copy(alpha = 0.14f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp))
+        }
+        if (post.excerpt.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(post.excerpt, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("${post.publishTime}  ·  访问 ${post.visits}  ·  评论 ${post.comments}",
+            fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
+                onWrite: () -> Unit, onOpenPost: (PostItem) -> Unit,
+                onOpenDraft: (LocalDraft) -> Unit) {
+    var posts by remember { mutableStateOf<List<PostItem>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var drafts by remember { mutableStateOf(store.drafts(site.url)) }
+    LaunchedEffect(site.url, refreshKey) {
+        drafts = store.drafts(site.url)
+        try { posts = HaloApi.posts(site.url, cookie, 1, 50).second }
+        catch (e: Exception) { error = e.message }
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 116.dp)) {
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { LargeTitle("文章") }
+                IconButton(onClick = onWrite,
+                    modifier = Modifier.padding(end = 12.dp).size(44.dp)) {
+                    Icon(Icons.Outlined.EditNote, "写文章", Modifier.size(26.dp),
+                        tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+        if (drafts.isNotEmpty()) {
+            item {
+                Text("本地草稿", fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+            }
+            items(drafts) { draft ->
+                Column(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .clickable { onOpenDraft(draft) }.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(draft.title.ifBlank { "无标题草稿" }, fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        IconButton(onClick = {
+                            store.deleteDraft(draft.id); drafts = store.drafts(site.url)
+                        }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.DeleteOutline, "删除草稿", Modifier.size(20.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Text(
+                        java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+                            .format(java.util.Date(draft.updatedAt)) + " 自动保存",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            item {
+                Text("全部文章", fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+            }
+        }
+        item {
+            when {
+                error != null -> Text(error!!, color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 20.dp))
+                posts == null -> Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+                posts!!.isEmpty() -> Text("还没有文章，点首页「写文章」开始第一篇。",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp))
+            }
+        }
+        items(posts ?: emptyList()) { PostRow(it) { onOpenPost(it) } }
+    }
+}
+
+@Composable
+fun Placeholder(title: String, hint: String, icon: ImageVector) {
+    Column(Modifier.fillMaxSize()) {
+        LargeTitle(title)
+        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center) {
+            Icon(icon, null, Modifier.size(52.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(14.dp))
+            Text(hint, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 40.dp))
+        }
+    }
+}
+
+@Composable
+fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int,
+    onGlassLevel: (Int) -> Unit, onLogout: () -> Unit, onSwitchSite: () -> Unit) {
+    var fingerprint by remember { mutableStateOf(store.fingerprintEnabled) }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 116.dp)) {
+        item { LargeTitle("更多") }
+        item {
+            Column(Modifier.padding(horizontal = 20.dp)) {
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                    .background(MaterialTheme.colorScheme.surface).padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    SiteAvatar(site.url)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(site.name.ifBlank { "我的博客" }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${site.username} · ${site.url.removePrefix("https://")}", fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("安全", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Fingerprint, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("指纹登录", fontSize = 17.sp)
+                            Text(if (activity.biometricAvailable()) "打开 App 时指纹解锁" else "此设备未设置指纹",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(fingerprint, { v ->
+                            fingerprint = v; store.fingerprintEnabled = v
+                        }, enabled = activity.biometricAvailable())
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("外观", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.WaterDrop, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("液态玻璃", fontSize = 17.sp)
+                            Text("底部导航栏的玻璃强度", fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    listOf(0 to "无", 1 to "标准", 2 to "极致").forEachIndexed { i, (level, label) ->
+                        if (i > 0) HorizontalDivider(Modifier.padding(start = 52.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                            .clickable { onGlassLevel(level) }
+                            .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(label, fontSize = 17.sp, modifier = Modifier.weight(1f)
+                                .padding(start = 36.dp))
+                            if (glassLevel == level)
+                                Icon(Icons.Filled.Check, "当前", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("博客", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                    SettingRow(Icons.Outlined.SwapHoriz, "切换博客", onSwitchSite)
+                    HorizontalDivider(Modifier.padding(start = 52.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingRow(Icons.Outlined.Logout, "退出登录", onLogout, destructive = true)
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("页面、分类标签、主题设置、插件与系统设置将在里程碑 3-4 上线。",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingRow(icon: ImageVector, label: String, onClick: () -> Unit, destructive: Boolean = false) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable { onClick() }.padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, tint = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(12.dp))
+        Text(label, fontSize = 17.sp,
+            color = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f))
+        Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
