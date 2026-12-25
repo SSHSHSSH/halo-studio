@@ -41,9 +41,9 @@ object HaloApi {
         return s
     }
 
-    private fun conn(url: String, cookie: String? = null): HttpURLConnection =
+    private fun conn(url: String, cookie: String? = null, readTimeoutMs: Int = 20000): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15000; readTimeout = 20000
+            connectTimeout = 15000; readTimeout = readTimeoutMs
             instanceFollowRedirects = false
             setRequestProperty("User-Agent", UA)
             setRequestProperty("Accept", "application/json, text/html")
@@ -67,7 +67,12 @@ object HaloApi {
         Site(base, title, "")
     }
 
-    fun faviconUrl(base: String) = "$base/themes/theme-hao/assets/images/hao-logo.jpg"
+    // Generic build: no site is prefilled and no theme is assumed. Try the
+    // standard favicon first, then the Hao theme logo as a fallback.
+    fun faviconUrls(base: String): List<String> = listOf(
+        "$base/favicon.ico",
+        "$base/themes/theme-hao/assets/images/hao-logo.jpg"
+    )
 
     /** Halo login page encrypts the password client-side with RSA (JSEncrypt,
      *  PKCS#1 v1.5) using the publicKey embedded in the page; plaintext is
@@ -187,7 +192,9 @@ object HaloApi {
             ?.substringAfter('=')?.let { java.net.URLDecoder.decode(it, "UTF-8") }
 
     private fun requestJson(method: String, url: String, cookie: String, body: JSONObject?): JSONObject {
-        val c = conn(url, cookie)
+        // Writes (save/publish) get a generous timeout: a slow server or a
+        // large post must not surface as a spurious publish timeout.
+        val c = conn(url, cookie, readTimeoutMs = 60000)
         c.requestMethod = method
         xsrf(cookie)?.let { c.setRequestProperty("X-XSRF-TOKEN", it) }
         if (body != null) {
@@ -242,6 +249,47 @@ object HaloApi {
             if (name.isBlank()) null else Taxon(name, display.ifBlank { name })
         }
     }
+
+    private fun slugify(displayName: String, fallbackPrefix: String): String {
+        val slug = displayName.trim().lowercase()
+            .replace(Regex("[^a-z0-9]+"), "-").trim('-')
+        return slug.ifBlank { fallbackPrefix + System.currentTimeMillis().toString(36) }
+    }
+
+    /** Create a category via the extension API; returns it for auto-select. */
+    suspend fun createCategory(base: String, cookie: String, displayName: String): Taxon =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("apiVersion", "content.halo.run/v1alpha1")
+                .put("kind", "Category")
+                .put("metadata", JSONObject().put("name", "").put("generateName", "category-"))
+                .put("spec", JSONObject()
+                    .put("displayName", displayName.trim())
+                    .put("slug", slugify(displayName, "category-"))
+                    .put("description", "").put("cover", "").put("template", "")
+                    .put("priority", 0).put("children", JSONArray()))
+            val resp = requestJson("POST", "$base/apis/content.halo.run/v1alpha1/categories", cookie, body)
+            val name = resp.optJSONObject("metadata")?.optString("name") ?: ""
+            if (name.isBlank()) throw ApiException("分类创建成功但未返回标识")
+            Taxon(name, displayName.trim())
+        }
+
+    /** Create a tag via the extension API; returns it for auto-select. */
+    suspend fun createTag(base: String, cookie: String, displayName: String): Taxon =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("apiVersion", "content.halo.run/v1alpha1")
+                .put("kind", "Tag")
+                .put("metadata", JSONObject().put("name", "").put("generateName", "tag-"))
+                .put("spec", JSONObject()
+                    .put("displayName", displayName.trim())
+                    .put("slug", slugify(displayName, "tag-"))
+                    .put("color", "").put("cover", ""))
+            val resp = requestJson("POST", "$base/apis/content.halo.run/v1alpha1/tags", cookie, body)
+            val name = resp.optJSONObject("metadata")?.optString("name") ?: ""
+            if (name.isBlank()) throw ApiException("标签创建成功但未返回标识")
+            Taxon(name, displayName.trim())
+        }
 
     /** Full post + head content for editing. */
     suspend fun postDetail(base: String, cookie: String, item: PostItem): PostDetail =
@@ -326,7 +374,8 @@ object HaloApi {
         base: String, cookie: String, fileName: String, mime: String, bytes: ByteArray
     ): String = withContext(Dispatchers.IO) {
         val boundary = "----HaloAdmin" + System.currentTimeMillis()
-        val c = conn("$base/apis/api.console.halo.run/v1alpha1/attachments/-/upload", cookie)
+        val c = conn("$base/apis/api.console.halo.run/v1alpha1/attachments/-/upload", cookie,
+            readTimeoutMs = 120000)
         c.requestMethod = "POST"
         c.doOutput = true
         xsrf(cookie)?.let { c.setRequestProperty("X-XSRF-TOKEN", it) }
