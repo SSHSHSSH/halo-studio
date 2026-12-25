@@ -41,7 +41,9 @@ import com.mohamedrejeb.richeditor.model.HeadingStyle
 import com.mohamedrejeb.richeditor.model.RichTextState
 import com.mohamedrejeb.richeditor.model.rememberRichTextState
 import com.mohamedrejeb.richeditor.ui.BasicRichTextEditor
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -59,19 +61,58 @@ import java.util.UUID
 
 enum class EditorMode { Rich, Markdown }
 
+/** App-scoped publish job: publishing runs in the background so the editor
+ *  can be minimized (back) without interrupting it. The floating pill in
+ *  MainActivity observes this state (Apple-style progress feedback in the
+ *  interface, not an alert). On failure the local draft is kept and the
+ *  pill offers retry. */
+object PublishCenter {
+    sealed interface State {
+        data object Idle : State
+        data class Running(val label: String) : State
+        data class Done(val label: String) : State
+        data class Failed(val label: String) : State
+    }
+    var state by mutableStateOf<State>(State.Idle)
+        private set
+    private var retryAction: (() -> Unit)? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    fun start(label: String, job: suspend () -> String) {
+        state = State.Running(label)
+        retryAction = { start(label, job) }
+        scope.launch {
+            try {
+                val done = job()
+                state = State.Done(done)
+                delay(4000)
+                if (state is State.Done) state = State.Idle
+            } catch (e: Exception) {
+                state = State.Failed(e.message ?: "发布失败，草稿已保留")
+            }
+        }
+    }
+    fun retry() { retryAction?.invoke() }
+    fun dismiss() { state = State.Idle }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditorScreen(
     store: Store, site: Site, cookie: String,
     detail: PostDetail?, localDraft: LocalDraft?,
-    onClose: () -> Unit, onDone: (String) -> Unit
+    onClose: () -> Unit, onDone: (String) -> Unit,
+    onMinimize: () -> Unit = onClose
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
     val accent = MaterialTheme.colorScheme.primary
 
-    val draftId = remember { localDraft?.id ?: UUID.randomUUID().toString() }
+    // Deterministic per article so re-editing the same post reuses one draft.
+    val draftId = remember {
+        detail?.name?.let { "post-$it" } ?: localDraft?.id ?: UUID.randomUUID().toString()
+    }
     var title by remember { mutableStateOf(localDraft?.title ?: detail?.title ?: "") }
     var slug by remember {
         mutableStateOf(localDraft?.slug ?: detail?.slug ?: "")
@@ -123,9 +164,11 @@ fun EditorScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var savedLabel by remember { mutableStateOf(if (localDraft != null) "本地草稿" else "") }
     var showSettings by remember { mutableStateOf(false) }
+    var newCategory by remember { mutableStateOf("") }
+    var newTag by remember { mutableStateOf("") }
+    var creatingTaxon by remember { mutableStateOf<String?>(null) }
     var showLinkDialog by remember { mutableStateOf(false) }
     var linkUrl by remember { mutableStateOf("") }
-
     fun currentMarkdown(): String =
         if (mode == EditorMode.Markdown) mdValue.text else richState.toMarkdown()
 
@@ -171,23 +214,47 @@ fun EditorScreen(
 
     fun save(publish: Boolean) {
         if (title.isBlank()) { error = "先写个标题吧"; return }
-        busy = if (publish) "发布中…" else "保存中…"; error = null
+        error = null
+        // Snapshot everything now: the editor may be minimized/closed while
+        // the background job runs.
+        val md = currentMarkdown()
+        val (raw, content, rawType) = if (mode == EditorMode.Markdown) {
+            Triple(md, RichTextState().setMarkdown(md).toHtml(), "markdown")
+        } else {
+            val html = richState.toHtml()
+            Triple(html, html, "html")
+        }
+        val titleSnapshot = title.trim()
+        val slugSnapshot = effectiveSlug()
+        val catsSnapshot = selectedCategories.toList()
+        val tagsSnapshot = selectedTags.toList()
+        if (publish) {
+            // Minimizable publish: hand off to the app-scoped job and return
+            // to the list immediately; progress shows in the floating pill.
+            // Local draft is deleted only on success, kept for retry on
+            // failure (timeout included).
+            var savedName: String? = null
+            PublishCenter.start("正在发布「$titleSnapshot」…") {
+                val name = savedName ?: HaloApi.savePost(
+                    site.url, cookie, detail, titleSnapshot, slugSnapshot,
+                    catsSnapshot, tagsSnapshot, raw, content, rawType
+                ).also { savedName = it }
+                HaloApi.publishPost(site.url, cookie, name)
+                store.deleteDraft(draftId)
+                "文章已发布"
+            }
+            onMinimize()
+            return
+        }
+        busy = "保存中…"
         scope.launch {
             try {
-                val md = currentMarkdown()
-                val (raw, content, rawType) = if (mode == EditorMode.Markdown) {
-                    Triple(md, RichTextState().setMarkdown(md).toHtml(), "markdown")
-                } else {
-                    val html = richState.toHtml()
-                    Triple(html, html, "html")
-                }
-                val name = HaloApi.savePost(
-                    site.url, cookie, detail, title.trim(), effectiveSlug(),
-                    selectedCategories.toList(), selectedTags.toList(), raw, content, rawType
+                val savedName = HaloApi.savePost(
+                    site.url, cookie, detail, titleSnapshot, slugSnapshot,
+                    catsSnapshot, tagsSnapshot, raw, content, rawType
                 )
-                if (publish) HaloApi.publishPost(site.url, cookie, name)
                 store.deleteDraft(draftId)
-                onDone(if (publish) "文章已发布" else "草稿已保存到博客")
+                onDone("草稿已保存到博客")
             } catch (e: Exception) {
                 error = e.message ?: "保存失败"
             }
@@ -417,19 +484,61 @@ fun EditorScreen(
                 Spacer(Modifier.height(20.dp))
                 Text("分类", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
-                if (categories.isEmpty()) Text("暂无分类（或加载失败）", fontSize = 15.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                else ChipFlow(categories, selectedCategories) { taxon ->
+                if (categories.isNotEmpty()) ChipFlow(categories, selectedCategories) { taxon ->
                     selectedCategories = selectedCategories.toggle(taxon.name)
                 }
+                Spacer(Modifier.height(10.dp))
+                NewTaxonRow(
+                    value = newCategory, onValueChange = { newCategory = it },
+                    placeholder = "新建分类", busy = creatingTaxon == "category",
+                    onCreate = {
+                        val name = newCategory.trim()
+                        if (name.isBlank()) return@NewTaxonRow
+                        categories.firstOrNull { it.displayName == name }?.let {
+                            selectedCategories = selectedCategories + it.name
+                            newCategory = ""; return@NewTaxonRow
+                        }
+                        creatingTaxon = "category"
+                        scope.launch {
+                            try {
+                                val created = HaloApi.createCategory(site.url, cookie, name)
+                                categories = categories + created
+                                selectedCategories = selectedCategories + created.name
+                                newCategory = ""
+                            } catch (e: Exception) { error = e.message ?: "分类创建失败" }
+                            creatingTaxon = null
+                        }
+                    }
+                )
                 Spacer(Modifier.height(20.dp))
                 Text("标签", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
-                if (tags.isEmpty()) Text("暂无标签（或加载失败）", fontSize = 15.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                else ChipFlow(tags, selectedTags) { taxon ->
+                if (tags.isNotEmpty()) ChipFlow(tags, selectedTags) { taxon ->
                     selectedTags = selectedTags.toggle(taxon.name)
                 }
+                Spacer(Modifier.height(10.dp))
+                NewTaxonRow(
+                    value = newTag, onValueChange = { newTag = it },
+                    placeholder = "新建标签", busy = creatingTaxon == "tag",
+                    onCreate = {
+                        val name = newTag.trim()
+                        if (name.isBlank()) return@NewTaxonRow
+                        tags.firstOrNull { it.displayName == name }?.let {
+                            selectedTags = selectedTags + it.name
+                            newTag = ""; return@NewTaxonRow
+                        }
+                        creatingTaxon = "tag"
+                        scope.launch {
+                            try {
+                                val created = HaloApi.createTag(site.url, cookie, name)
+                                tags = tags + created
+                                selectedTags = selectedTags + created.name
+                                newTag = ""
+                            } catch (e: Exception) { error = e.message ?: "标签创建失败" }
+                            creatingTaxon = null
+                        }
+                    }
+                )
                 Spacer(Modifier.height(28.dp))
                 Button(
                     onClick = { showSettings = false; save(publish = true) },
@@ -459,6 +568,32 @@ fun EditorScreen(
 
 private fun Set<String>.toggle(item: String): Set<String> =
     if (item in this) this - item else this + item
+
+/** Inline create row in the settings sheet: type a name, tap 添加, the new
+ *  category/tag is created on the blog and auto-selected. */
+@Composable
+private fun NewTaxonRow(
+    value: String, onValueChange: (String) -> Unit,
+    placeholder: String, busy: Boolean, onCreate: () -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+            value, onValueChange, singleLine = true,
+            placeholder = { Text(placeholder) },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(10.dp))
+        Button(
+            onClick = onCreate, enabled = !busy && value.isNotBlank(),
+            shape = CircleShape, contentPadding = PaddingValues(horizontal = 18.dp),
+            modifier = Modifier.height(44.dp)
+        ) {
+            if (busy) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White)
+            else Text("添加", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
