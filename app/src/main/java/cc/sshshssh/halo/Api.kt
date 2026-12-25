@@ -1,0 +1,350 @@
+package cc.sshshssh.halo
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import android.util.Base64
+import java.security.KeyFactory
+import java.security.spec.X509EncodedKeySpec
+import javax.crypto.Cipher
+
+data class PostItem(
+    val name: String, val title: String, val slug: String, val phase: String,
+    val publishTime: String, val excerpt: String, val visits: Int, val comments: Int,
+    val categories: List<String> = emptyList(), val tags: List<String> = emptyList()
+)
+
+data class Taxon(val name: String, val displayName: String)
+
+data class PostDetail(
+    val name: String, val title: String, val slug: String, val phase: String,
+    val categories: List<String>, val tags: List<String>,
+    val raw: String, val content: String, val rawType: String,
+    val postJson: JSONObject?
+)
+
+data class Overview(val posts: Int, val comments: Int, val attachments: Int, val visits: Int, val recent: List<PostItem>)
+
+class ApiException(message: String) : Exception(message)
+
+object HaloApi {
+    private const val UA = "Mozilla/5.0 (Linux; Android 14) HaloAdmin/0.1"
+
+    fun normalize(raw: String): String {
+        var s = raw.trim().trimEnd('/')
+        if (!s.startsWith("http://") && !s.startsWith("https://")) s = "https://$s"
+        return s
+    }
+
+    private fun conn(url: String, cookie: String? = null): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15000; readTimeout = 20000
+            instanceFollowRedirects = false
+            setRequestProperty("User-Agent", UA)
+            setRequestProperty("Accept", "application/json, text/html")
+            if (cookie != null) setRequestProperty("Cookie", cookie)
+        }
+
+    private fun read(c: HttpURLConnection): String =
+        (if (c.responseCode in 200..299) c.inputStream else c.errorStream)
+            ?.bufferedReader()?.readText() ?: ""
+
+    /** Fetch site title + favicon URL from homepage; validates it looks like a Halo site. */
+    suspend fun probeSite(base: String): Site = withContext(Dispatchers.IO) {
+        val c = conn(base)
+        if (c.responseCode !in 200..399) throw ApiException("无法访问该地址（${c.responseCode}）")
+        val html = read(c)
+        val title = Regex("<title>([^<]*)</title>").find(html)?.groupValues?.get(1)?.trim()
+            ?: throw ApiException("该地址不像一个博客站点")
+        // Confirm Halo by its public content API shape.
+        val check = conn("$base/apis/api.content.halo.run/v1alpha1/posts?page=1&size=1")
+        if (check.responseCode != 200) throw ApiException("未检测到 Halo 接口，请确认是 Halo 博客地址")
+        Site(base, title, "")
+    }
+
+    fun faviconUrl(base: String) = "$base/themes/theme-hao/assets/images/hao-logo.jpg"
+
+    /** Halo login page encrypts the password client-side with RSA (JSEncrypt,
+     *  PKCS#1 v1.5) using the publicKey embedded in the page; plaintext is
+     *  rejected as invalid-credential (401). Mirror that here. */
+    private fun encryptPassword(html: String, password: String): String {
+        val pub = Regex("const publicKey = \"([^\"]+)\"").find(html)?.groupValues?.get(1)
+            ?.replace("\\/", "/") ?: return password
+        val key = KeyFactory.getInstance("RSA")
+            .generatePublic(X509EncodedKeySpec(Base64.decode(pub, Base64.DEFAULT)))
+        val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        return Base64.encodeToString(cipher.doFinal(password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+    }
+
+    /** Form login: GET /login for CSRF + RSA public key + cookies, POST
+     *  RSA-encrypted credentials. Returns session cookie header value.
+     *  Password is used once, never stored. */
+    suspend fun login(base: String, username: String, password: String): String = withContext(Dispatchers.IO) {
+        val get = conn("$base/login")
+        val html = read(get)
+        if (get.responseCode != 200) throw ApiException("登录页打不开（${get.responseCode}）")
+        val csrf = Regex("name=\"_csrf\"[^>]*value=\"([^\"]*)\"").find(html)?.groupValues?.get(1)
+            ?: throw ApiException("登录页缺少校验信息")
+        val cookies = mutableMapOf<String, String>()
+        fun collect(c: HttpURLConnection) {
+            c.headerFields["Set-Cookie"]?.forEach { h ->
+                val pair = h.substringBefore(';')
+                val i = pair.indexOf('=')
+                if (i > 0) cookies[pair.substring(0, i).trim()] = pair.substring(i + 1).trim()
+            }
+        }
+        collect(get)
+        val post = conn("$base/login", cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
+        post.requestMethod = "POST"
+        post.doOutput = true
+        post.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        val body = listOf(
+            "username" to username, "password" to encryptPassword(html, password),
+            "_csrf" to csrf, "remember-me" to "true"
+        ).joinToString("&") { "${it.first}=${URLEncoder.encode(it.second, "UTF-8")}" }
+        OutputStreamWriter(post.outputStream).use { it.write(body) }
+        val respBody = read(post)
+        collect(post)
+        val location = post.getHeaderField("Location") ?: ""
+        when {
+            location.contains("error=invalid-credential") -> throw ApiException("用户名或密码不正确")
+            location.contains("error") -> throw ApiException("登录失败，请稍后重试")
+            post.responseCode == 401 -> throw ApiException(
+                try { JSONObject(respBody).optString("detail").ifBlank { "用户名或密码不正确" } }
+                catch (e: Exception) { "用户名或密码不正确" })
+            post.responseCode in 300..399 -> cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            else -> throw ApiException("登录失败（${post.responseCode}）")
+        }
+    }
+
+    private fun getJson(url: String, cookie: String?): JSONObject {
+        val c = conn(url, cookie)
+        val text = read(c)
+        if (c.responseCode == 302 || c.responseCode == 401 || c.responseCode == 403)
+            throw ApiException("登录已过期，请重新登录")
+        if (c.responseCode != 200) throw ApiException("请求失败（${c.responseCode}）")
+        return JSONObject(text)
+    }
+
+    private fun parsePosts(json: JSONObject): List<PostItem> {
+        val items = json.optJSONArray("items") ?: return emptyList()
+        return (0 until items.length()).map { i ->
+            val o = items.getJSONObject(i)
+            // Console API wraps each entry as {post:{spec,status,...},stats,...};
+            // public content API returns spec/status at top level. Unwrap both.
+            val post = o.optJSONObject("post") ?: o
+            val spec = post.optJSONObject("spec") ?: JSONObject()
+            val status = post.optJSONObject("status") ?: JSONObject()
+            val stats = o.optJSONObject("stats") ?: JSONObject()
+            fun strList(key: String): List<String> {
+                val a = spec.optJSONArray(key) ?: return emptyList()
+                return (0 until a.length()).map { a.optString(it) }.filter { it.isNotBlank() }
+            }
+            PostItem(
+                name = post.optJSONObject("metadata")?.optString("name") ?: "",
+                title = spec.optString("title").ifBlank { "无标题" },
+                slug = spec.optString("slug"),
+                phase = status.optString("phase", if (spec.optBoolean("publish")) "PUBLISHED" else "DRAFT"),
+                publishTime = spec.optString("publishTime").take(10),
+                excerpt = status.optString("excerpt"),
+                visits = stats.optInt("visit"),
+                comments = stats.optInt("comment"),
+                categories = strList("categories"), tags = strList("tags")
+            )
+        }
+    }
+
+    suspend fun posts(base: String, cookie: String, page: Int = 1, size: Int = 20): Pair<Int, List<PostItem>> =
+        withContext(Dispatchers.IO) {
+            val json = getJson("$base/apis/api.console.halo.run/v1alpha1/posts?page=$page&size=$size", cookie)
+            json.optInt("total") to parsePosts(json)
+        }
+
+    private fun totalOf(url: String, cookie: String): Int =
+        try { getJson(url, cookie).optInt("total") } catch (e: Exception) { 0 }
+
+    suspend fun overview(base: String, cookie: String): Overview = withContext(Dispatchers.IO) {
+        val (postTotal, recent) = posts(base, cookie, 1, 5)
+        val comments = totalOf("$base/apis/api.console.halo.run/v1alpha1/comments?page=1&size=1", cookie)
+        val attachments = totalOf("$base/apis/api.console.halo.run/v1alpha1/attachments?page=1&size=1", cookie)
+        val visits = try {
+            val pub = getJson("$base/apis/api.content.halo.run/v1alpha1/posts?page=1&size=50", null)
+            parsePosts(pub).sumOf { it.visits }
+        } catch (e: Exception) { recent.sumOf { it.visits } }
+        Overview(postTotal, comments, attachments, visits, recent)
+    }
+
+    // ---- Write APIs (console) ----
+    // Session-cookie auth needs the XSRF token echoed back as a header.
+    private fun xsrf(cookie: String): String? =
+        cookie.split(";").map { it.trim() }.firstOrNull { it.startsWith("XSRF-TOKEN=") }
+            ?.substringAfter('=')?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+
+    private fun requestJson(method: String, url: String, cookie: String, body: JSONObject?): JSONObject {
+        val c = conn(url, cookie)
+        c.requestMethod = method
+        xsrf(cookie)?.let { c.setRequestProperty("X-XSRF-TOKEN", it) }
+        if (body != null) {
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        }
+        val text = read(c)
+        if (c.responseCode == 302 || c.responseCode == 401 || c.responseCode == 403)
+            throw ApiException("登录已过期，请重新登录")
+        if (c.responseCode !in 200..299) {
+            val detail = try {
+                val o = JSONObject(text)
+                o.optString("detail").ifBlank { o.optString("title") }
+            } catch (e: Exception) { "" }
+            throw ApiException(detail.ifBlank { "请求失败（${c.responseCode}）" })
+        }
+        return if (text.isBlank()) JSONObject() else JSONObject(text)
+    }
+
+    private fun getJsonArray(url: String, cookie: String): JSONArray {
+        val c = conn(url, cookie)
+        val text = read(c)
+        if (c.responseCode != 200) throw ApiException("请求失败（${c.responseCode}）")
+        return JSONArray(text)
+    }
+
+    suspend fun categories(base: String, cookie: String): List<Taxon> = withContext(Dispatchers.IO) {
+        val out = mutableListOf<Taxon>()
+        fun walk(nodes: JSONArray) {
+            for (i in 0 until nodes.length()) {
+                val node = nodes.optJSONObject(i) ?: continue
+                val cat = node.optJSONObject("category") ?: node
+                val name = cat.optJSONObject("metadata")?.optString("name") ?: ""
+                val display = cat.optJSONObject("spec")?.optString("displayName") ?: ""
+                if (name.isNotBlank()) out += Taxon(name, display.ifBlank { name })
+                node.optJSONArray("children")?.let { walk(it) }
+            }
+        }
+        walk(getJsonArray("$base/apis/api.console.halo.run/v1alpha1/categories/-/tree", cookie))
+        out
+    }
+
+    suspend fun tags(base: String, cookie: String): List<Taxon> = withContext(Dispatchers.IO) {
+        val json = getJson("$base/apis/api.console.halo.run/v1alpha1/tags?page=1&size=100", cookie)
+        val items = json.optJSONArray("items") ?: JSONArray()
+        (0 until items.length()).mapNotNull { i ->
+            val o = items.optJSONObject(i) ?: return@mapNotNull null
+            val tag = o.optJSONObject("tag") ?: o
+            val name = tag.optJSONObject("metadata")?.optString("name") ?: ""
+            val display = tag.optJSONObject("spec")?.optString("displayName") ?: ""
+            if (name.isBlank()) null else Taxon(name, display.ifBlank { name })
+        }
+    }
+
+    /** Full post + head content for editing. */
+    suspend fun postDetail(base: String, cookie: String, item: PostItem): PostDetail =
+        withContext(Dispatchers.IO) {
+            val postJson = try {
+                getJson("$base/apis/content.halo.run/v1alpha1/posts/${item.name}", cookie)
+            } catch (e: Exception) { null }
+            val head = getJson(
+                "$base/apis/api.console.halo.run/v1alpha1/posts/${item.name}/head-content", cookie)
+            val contentObj = head.optJSONObject("content") ?: head
+            PostDetail(
+                name = item.name, title = item.title, slug = item.slug, phase = item.phase,
+                categories = item.categories, tags = item.tags,
+                raw = contentObj.optString("raw"), content = contentObj.optString("content"),
+                rawType = contentObj.optString("rawType", "html"),
+                postJson = postJson
+            )
+        }
+
+    private fun postPayload(
+        detail: PostDetail?, title: String, slug: String,
+        categories: List<String>, tags: List<String>,
+        raw: String, content: String, rawType: String
+    ): JSONObject {
+        val post = detail?.postJson?.let { JSONObject(it.toString()) } ?: JSONObject()
+            .put("apiVersion", "content.halo.run/v1alpha1")
+            .put("kind", "Post")
+            .put("metadata", JSONObject().put("name", "").put("generateName", "post-"))
+            .put("spec", JSONObject())
+        val spec = post.optJSONObject("spec") ?: JSONObject().also { post.put("spec", it) }
+        spec.put("title", title)
+        spec.put("slug", slug)
+        if (!spec.has("template")) spec.put("template", "")
+        if (!spec.has("cover")) spec.put("cover", "")
+        if (!spec.has("deleted")) spec.put("deleted", false)
+        if (!spec.has("pinned")) spec.put("pinned", false)
+        if (!spec.has("allowComment")) spec.put("allowComment", true)
+        if (!spec.has("visible")) spec.put("visible", "PUBLIC")
+        if (!spec.has("priority")) spec.put("priority", 0)
+        if (!spec.has("excerpt")) spec.put("excerpt",
+            JSONObject().put("autoGenerate", true).put("raw", ""))
+        spec.put("categories", JSONArray(categories))
+        spec.put("tags", JSONArray(tags))
+        if (!spec.has("htmlMetas")) spec.put("htmlMetas", JSONArray())
+        return JSONObject()
+            .put("post", post)
+            .put("content", JSONObject()
+                .put("raw", raw).put("content", content).put("rawType", rawType))
+    }
+
+    /** Create (detail == null) or update a post as draft content. Returns metadata.name. */
+    suspend fun savePost(
+        base: String, cookie: String, detail: PostDetail?,
+        title: String, slug: String, categories: List<String>, tags: List<String>,
+        raw: String, content: String, rawType: String
+    ): String = withContext(Dispatchers.IO) {
+        val payload = postPayload(detail, title, slug, categories, tags, raw, content, rawType)
+        val resp = if (detail == null)
+            requestJson("POST", "$base/apis/api.console.halo.run/v1alpha1/posts", cookie, payload)
+        else
+            requestJson("PUT", "$base/apis/api.console.halo.run/v1alpha1/posts/${detail.name}", cookie, payload)
+        resp.optJSONObject("metadata")?.optString("name")?.ifBlank { detail?.name ?: "" }
+            ?: detail?.name ?: throw ApiException("保存成功但未返回文章标识")
+    }
+
+    suspend fun publishPost(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/posts/$name/publish", cookie, null)
+        }
+    }
+
+    suspend fun unpublishPost(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/posts/$name/unpublish", cookie, null)
+        }
+    }
+
+    /** Upload an image to Halo attachments; returns its permalink path/URL. */
+    suspend fun uploadImage(
+        base: String, cookie: String, fileName: String, mime: String, bytes: ByteArray
+    ): String = withContext(Dispatchers.IO) {
+        val boundary = "----HaloAdmin" + System.currentTimeMillis()
+        val c = conn("$base/apis/api.console.halo.run/v1alpha1/attachments/-/upload", cookie)
+        c.requestMethod = "POST"
+        c.doOutput = true
+        xsrf(cookie)?.let { c.setRequestProperty("X-XSRF-TOKEN", it) }
+        c.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+        c.outputStream.use { out ->
+            out.write(("--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
+                "Content-Type: $mime\r\n\r\n").toByteArray(Charsets.UTF_8))
+            out.write(bytes)
+            out.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+        }
+        val text = read(c)
+        if (c.responseCode == 302 || c.responseCode == 401 || c.responseCode == 403)
+            throw ApiException("登录已过期，请重新登录")
+        if (c.responseCode !in 200..299) throw ApiException("图片上传失败（${c.responseCode}）")
+        val o = JSONObject(text)
+        val permalink = o.optJSONObject("status")?.optString("permalink") ?: ""
+        if (permalink.isBlank()) throw ApiException("图片上传成功但未返回地址")
+        if (permalink.startsWith("http")) permalink else base + permalink
+    }
+}
