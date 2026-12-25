@@ -121,10 +121,24 @@ class Store(context: Context) {
                 updatedAt = o.optLong("updatedAt")
             )
         }.filter { it.siteUrl == siteUrl }.sortedByDescending { it.updatedAt }
+            .distinctBy { draftIdentity(it) }
     }
 
+    /** One local draft per article: editing the same post (or reopening the
+     *  same new-post draft) replaces the old copy instead of piling up. */
+    private fun draftIdentity(d: LocalDraft): String =
+        d.siteUrl + "|" + (d.postName?.let { "post:$it" } ?: "draft:${d.id}")
+
     fun saveDraft(draft: LocalDraft) {
-        val all = draftsAll().filter { it.id != draft.id } + draft
+        val identity = draftIdentity(draft)
+        val all = draftsAll().filter { draftIdentity(it) != identity } + draft
+        writeDrafts(all)
+    }
+
+    /** Collapse duplicates saved by older versions, newest wins. */
+    fun dedupeDrafts() {
+        val all = draftsAll().sortedByDescending { it.updatedAt }
+            .distinctBy { draftIdentity(it) }
         writeDrafts(all)
     }
 
