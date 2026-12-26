@@ -25,45 +25,39 @@ jobs:
       - name: Build release APK
         run: gradle --no-daemon assembleRelease
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk HaloStudio-v0.2.3.apk
+        run: cp app/build/outputs/apk/release/app-release.apk HaloStudio-v0.2.4.apk
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.3
-          name: Halo Studio v0.2.3
+          tag_name: v0.2.4
+          name: Halo Studio v0.2.4
           body: |
             ## ✨ 本版亮点
 
-            - 文章预览：编辑器内一键看渲染效果，边写边看
-            - 长按文章出互动菜单：预览、编辑、发布/取消发布、历史版本、删除
-            - App 正式更名 Halo Studio
-
-            ## 🆕 新增
-
-            - 编辑器预览（顶栏眼睛图标）
-            - 文章长按互动菜单，含取消发布
-            - 文章设置补全：封面、摘要、置顶、允许评论、可见性等
-            - 文章历史版本：本地快照可预览、恢复，每篇保留最近 20 份
-            - 添加博客空状态与底部 Tab 切换动画
+            - 预览全屏原生渲染：封面、标题、元信息、正文排版与博客文章页一致，不跳浏览器、不用内嵌网页
+            - 长按菜单重做 iOS 风格：卡片浮起、背景变暗、毛玻璃分组菜单
+            - 发布链路再加固：换 OkHttp 传输，代理与隧道环境下发布更稳
 
             ## 💡 改进
 
-            - 侧滑返回跟手动画，页面随手指位移预览
-            - 错误提示中文化，失败原因一目了然
+            - 编辑器内与长按菜单预览统一同一套全屏预览
+            - 文章页右上角新建按钮改液态玻璃圆形按钮，跟随玻璃三档设置
+            - 字体全走系统默认，字号字重按 Apple 排版层级
+            - 删除文章独立红色分组，防误触
 
             ## 🐛 修复
 
-            - 修复发布时连接中断导致发不出去的问题，弱网自动重试
+            - 修复部分网络环境下发布写请求被中断的问题
 
             ## 📥 下载与安装
 
-            - 下载下方 `HaloStudio-v0.2.3.apk`，覆盖安装即可，已保存的站点与登录不会丢失。
+            - 下载下方 `HaloStudio-v0.2.4.apk`，覆盖安装即可，已保存的站点与登录不会丢失。
             - 首次使用：打开 App → 添加博客 → 输入你的 Halo 站点地址 → 用管理员账号登录。
             - 系统要求：Android 8.0 及以上；服务端 Halo 2.x 及以上（社区版可用）。
 
             > Halo Studio 是非官方第三方客户端，与 Halo 官方无关；使用你自己的管理员账号通过官方接口连接你的博客。
 
-            **完整变更记录**：https://github.com/SSHSHSSH/halo-studio/compare/v0.2.1...v0.2.3
+            **完整变更记录**：https://github.com/SSHSHSSH/halo-studio/compare/v0.2.3...v0.2.4
 
             感谢每一位反馈问题的用户 ❤️
-          files: HaloStudio-v0.2.3.apk
+          files: HaloStudio-v0.2.4.apk
