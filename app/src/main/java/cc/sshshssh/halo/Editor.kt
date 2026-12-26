@@ -28,12 +28,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -168,6 +170,7 @@ fun EditorScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var savedLabel by remember { mutableStateOf(if (localDraft != null) "本地草稿" else "") }
     var showSettings by remember { mutableStateOf(false) }
+    var showPreview by remember { mutableStateOf(false) }
     var postSettings by remember {
         mutableStateOf(PostSettings.fromPostJson(detail?.postJson))
     }
@@ -388,13 +391,14 @@ fun EditorScreen(
     PredictiveBackHandler(enabled = true) { flow ->
         try {
             flow.collect { event ->
-                if (!showSettings && !showHistory && !showLinkDialog) {
+                if (!showSettings && !showHistory && !showLinkDialog && !showPreview) {
                     backProgress = event.progress
                     backEdgeSign =
                         if (event.swipeEdge == BackEventCompat.EDGE_RIGHT) -1f else 1f
                 }
             }
             when {
+                showPreview -> showPreview = false
                 pendingDeleteVersion != null -> pendingDeleteVersion = null
                 showLinkDialog -> showLinkDialog = false
                 showHistory -> { previewVersion = null; showHistory = false }
@@ -443,6 +447,9 @@ fun EditorScreen(
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
+            IconButton(onClick = { showPreview = true }, modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Outlined.Visibility, "预览文章", Modifier.size(22.dp))
+            }
             IconButton(
                 onClick = { refreshHistory(); previewVersion = null; showHistory = true },
                 modifier = Modifier.size(44.dp)) {
@@ -684,6 +691,76 @@ fun EditorScreen(
                     }
                 )
 
+                Spacer(Modifier.height(24.dp))
+                Text("封面图", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    postSettings.cover,
+                    { postSettings = postSettings.copy(cover = it.trim()) },
+                    singleLine = true,
+                    placeholder = { Text("封面图片地址，留空无封面") },
+                    shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(20.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("自动生成摘要", fontSize = 17.sp)
+                        Text("关闭后可手动填写摘要", fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = postSettings.excerptAuto, onCheckedChange = {
+                        postSettings = postSettings.copy(excerptAuto = it)
+                    })
+                }
+                if (!postSettings.excerptAuto) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        postSettings.excerptRaw,
+                        { postSettings = postSettings.copy(excerptRaw = it) },
+                        placeholder = { Text("文章摘要") },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("置顶文章", fontSize = 17.sp, modifier = Modifier.weight(1f))
+                    Switch(checked = postSettings.pinned, onCheckedChange = {
+                        postSettings = postSettings.copy(pinned = it)
+                    })
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("允许评论", fontSize = 17.sp, modifier = Modifier.weight(1f))
+                    Switch(checked = postSettings.allowComment, onCheckedChange = {
+                        postSettings = postSettings.copy(allowComment = it)
+                    })
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("可见性", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant).padding(2.dp)
+                ) {
+                    listOf("PUBLIC" to "公开", "INTERNAL" to "登录可见", "PRIVATE" to "仅自己")
+                        .forEach { (value, label) ->
+                            val selected = postSettings.visible == value
+                            Box(
+                                Modifier.weight(1f).height(34.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) MaterialTheme.colorScheme.surface
+                                                else Color.Transparent)
+                                    .clickable {
+                                        postSettings = postSettings.copy(visible = value)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(label, fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold
+                                                 else FontWeight.Normal)
+                            }
+                        }
+                }
                 Spacer(Modifier.height(28.dp))
                 Button(
                     onClick = { showSettings = false; save(publish = true) },
@@ -700,6 +777,28 @@ fun EditorScreen(
         }
     }
 
+    if (showPreview) {
+        // In-app preview sheet, back closes only this layer.
+        val bodyHtml = remember(showPreview, mode, mdValue.text) {
+            if (mode == EditorMode.Markdown)
+                RichTextState().setMarkdown(mdValue.text).toHtml()
+            else richState.toHtml()
+        }
+        val meta = listOf(
+            categories.filter { it.name in selectedCategories }
+                .joinToString(" · ") { it.displayName },
+            tags.filter { it.name in selectedTags }
+                .joinToString("  ") { "#" + it.displayName }
+        ).filter { it.isNotBlank() }.joinToString("　")
+        ArticlePreview(
+            title = title.ifBlank { "无标题" },
+            meta = meta,
+            cover = postSettings.cover,
+            bodyHtml = bodyHtml,
+            baseUrl = site.url,
+            onClose = { showPreview = false }
+        )
+    }
     if (showHistory) {
         ModalBottomSheet(
             onDismissRequest = { previewVersion = null; showHistory = false },
@@ -1057,4 +1156,238 @@ private fun insertAtCursor(value: TextFieldValue, text: String): TextFieldValue 
     val sel = value.selection
     val newText = value.text.replaceRange(sel.start, sel.end, text)
     return TextFieldValue(newText, TextRange(sel.start + text.length))
+}
+
+/** In-app article preview sheet (v0.2.3): cover, title, meta and body
+ *  rendered natively. Same component inside the editor and from the
+ *  post list long-press menu. */
+sealed interface PreviewBlock {
+    data class Text(val text: androidx.compose.ui.text.AnnotatedString,
+                    val kind: String) : PreviewBlock
+    data class Image(val url: String) : PreviewBlock
+    data object Divider : PreviewBlock
+}
+
+fun parsePreviewHtml(html: String, baseUrl: String): List<PreviewBlock> {
+    val clean = html
+        .replace(Regex("(?is)<script.*?</script>"), "")
+        .replace(Regex("(?is)<style.*?</style>"), "")
+    val blocks = mutableListOf<PreviewBlock>()
+    var builder = androidx.compose.ui.text.AnnotatedString.Builder()
+    var kind = "p"
+    val styleStack = mutableListOf<androidx.compose.ui.text.SpanStyle>()
+    var listKind: String? = null
+    var listIndex = 0
+    fun flush() {
+        val text = builder.toAnnotatedString()
+        if (text.text.isNotBlank()) blocks += PreviewBlock.Text(text, kind)
+        builder = androidx.compose.ui.text.AnnotatedString.Builder()
+    }
+    fun decode(t: String) = t
+        .replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<")
+        .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+        .replace(Regex("&#(\\d+);")) { m ->
+            m.groupValues[1].toIntOrNull()?.let { it.toChar().toString() } ?: ""
+        }
+    val token = Regex("(?is)<(/?)([a-zA-Z0-9]+)([^>]*)>|([^<]+)")
+    for (m in token.findAll(clean)) {
+        val textPart = m.groupValues[4]
+        if (textPart.isNotEmpty()) {
+            val t = decode(textPart)
+            if (t.isBlank() && builder.toAnnotatedString().text.isEmpty()) continue
+            if (styleStack.isEmpty()) builder.append(t)
+            else builder.withStyle(styleStack.reduce { a, b -> a.merge(b) }) { append(t) }
+            continue
+        }
+        val closing = m.groupValues[1] == "/"
+        val tag = m.groupValues[2].lowercase()
+        val attrs = m.groupValues[3]
+        when (tag) {
+            "br" -> if (!closing) builder.append("\n")
+            "hr" -> if (!closing) { flush(); blocks += PreviewBlock.Divider }
+            "img" -> if (!closing) {
+                flush()
+                val src = Regex("""src\s*=\s*["']([^"']+)["']""")
+                    .find(attrs)?.groupValues?.get(1).orEmpty()
+                if (src.isNotBlank()) {
+                    val url = when {
+                        src.startsWith("http") -> src
+                        src.startsWith("/") -> baseUrl.trimEnd('/') + src
+                        else -> baseUrl.trimEnd('/') + "/" + src
+                    }
+                    blocks += PreviewBlock.Image(url)
+                }
+            }
+            "ul", "ol" -> {
+                flush()
+                if (closing) { listKind = null; listIndex = 0 }
+                else { listKind = tag; listIndex = 0 }
+            }
+            "li" -> {
+                flush()
+                if (!closing) {
+                    kind = "li"
+                    listIndex++
+                    builder.append(if (listKind == "ol") "$listIndex.  " else "•  ")
+                }
+            }
+            "p", "div", "section", "article", "figure", "figcaption",
+            "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "tr" -> {
+                flush()
+                if (!closing) kind = tag
+            }
+            "b", "strong" -> if (closing) styleStack.removeLastOrNull()
+                else styleStack += androidx.compose.ui.text.SpanStyle(
+                    fontWeight = FontWeight.Bold)
+            "i", "em" -> if (closing) styleStack.removeLastOrNull()
+                else styleStack += androidx.compose.ui.text.SpanStyle(
+                    fontStyle = FontStyle.Italic)
+            "u" -> if (closing) styleStack.removeLastOrNull()
+                else styleStack += androidx.compose.ui.text.SpanStyle(
+                    textDecoration = TextDecoration.Underline)
+            "s", "del", "strike" -> if (closing) styleStack.removeLastOrNull()
+                else styleStack += androidx.compose.ui.text.SpanStyle(
+                    textDecoration = TextDecoration.LineThrough)
+            "code" -> if (closing) styleStack.removeLastOrNull()
+                else styleStack += androidx.compose.ui.text.SpanStyle(
+                    fontSize = 15.sp)
+            "a" -> if (closing) styleStack.removeLastOrNull()
+                else styleStack += androidx.compose.ui.text.SpanStyle(
+                    color = Color(0xFF0A84FF),
+                    textDecoration = TextDecoration.Underline)
+        }
+    }
+    flush()
+    return blocks
+}
+
+@Composable
+fun PreviewImage(url: String, modifier: Modifier = Modifier) {
+    var bmp by remember(url) {
+        mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
+    }
+    LaunchedEffect(url) {
+        bmp = withContext(Dispatchers.IO) {
+            try {
+                val c = java.net.URL(url).openConnection()
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) HaloStudio")
+                c.connectTimeout = 10000; c.readTimeout = 15000
+                android.graphics.BitmapFactory.decodeStream(c.getInputStream())
+                    ?.asImageBitmap()
+            } catch (e: Exception) { null }
+        }
+    }
+    val image = bmp
+    if (image != null) {
+        androidx.compose.foundation.Image(
+            bitmap = image, contentDescription = null,
+            contentScale = androidx.compose.ui.layout.ContentScale.FillWidth,
+            modifier = modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ArticlePreview(title: String, meta: String, cover: String,
+                   bodyHtml: String, baseUrl: String, onClose: () -> Unit) {
+    val blocks = remember(bodyHtml, baseUrl) { parsePreviewHtml(bodyHtml, baseUrl) }
+    val coverUrl = cover.takeIf { it.isNotBlank() }?.let {
+        when {
+            it.startsWith("http") -> it
+            it.startsWith("/") -> baseUrl.trimEnd('/') + it
+            else -> baseUrl.trimEnd('/') + "/" + it
+        }
+    }
+    ModalBottomSheet(onDismissRequest = onClose,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("预览", fontSize = 28.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f))
+            IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Filled.Close, "关闭", Modifier.size(24.dp))
+            }
+        }
+        SelectionContainer {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 640.dp).verticalScroll(rememberScrollState())
+                    .padding(horizontal = 22.dp)
+                    .padding(bottom = 64.dp)
+            ) {
+                if (coverUrl != null) {
+                    PreviewImage(coverUrl)
+                    Spacer(Modifier.height(18.dp))
+                }
+                Text(title, fontSize = 30.sp, lineHeight = 38.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Default)
+                if (meta.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(meta, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.height(22.dp))
+                blocks.forEach { block ->
+                    when (block) {
+                        is PreviewBlock.Image -> {
+                            PreviewImage(block.url)
+                            Spacer(Modifier.height(16.dp))
+                        }
+                        PreviewBlock.Divider -> {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant
+                                    .copy(alpha = 0.6f))
+                            Spacer(Modifier.height(16.dp))
+                        }
+                        is PreviewBlock.Text -> {
+                            when (block.kind) {
+                                "h1" -> Text(block.text, fontSize = 26.sp,
+                                    lineHeight = 34.sp, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(top = 10.dp, bottom = 12.dp))
+                                "h2" -> Text(block.text, fontSize = 22.sp,
+                                    lineHeight = 30.sp, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(top = 8.dp, bottom = 10.dp))
+                                "h3", "h4", "h5", "h6" -> Text(block.text,
+                                    fontSize = 19.sp, lineHeight = 27.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(top = 6.dp, bottom = 8.dp))
+                                "blockquote" -> Row(
+                                    Modifier.padding(bottom = 16.dp)) {
+                                    Box(Modifier.width(3.dp)
+                                        .heightIn(min = 28.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(MaterialTheme.colorScheme
+                                            .outlineVariant))
+                                    Spacer(Modifier.width(14.dp))
+                                    Text(block.text, fontSize = 17.sp,
+                                        lineHeight = 29.sp,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant)
+                                }
+                                "pre" -> Column(
+                                    Modifier.fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .padding(16.dp)
+                                        .padding(bottom = 0.dp)) {
+                                    Text(block.text, fontSize = 14.sp,
+                                        lineHeight = 22.sp)
+                                    Spacer(Modifier.height(0.dp))
+                                }.also { Spacer(Modifier.height(16.dp)) }
+                                "li" -> Text(block.text, fontSize = 17.sp,
+                                    lineHeight = 29.sp,
+                                    modifier = Modifier.padding(start = 6.dp, bottom = 6.dp))
+                                else -> Text(block.text, fontSize = 17.sp,
+                                    lineHeight = 30.sp,
+                                    modifier = Modifier.padding(bottom = 16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
