@@ -333,6 +333,11 @@ fun App(store: Store, activity: MainActivity) {
                 Text(notice!!, fontSize = 15.sp)
             }
         }
+        if (tab == Tab.Posts && editing == null) {
+            GlassCircleButton(glassLevel, backdrop, { editing = null to null },
+                Modifier.align(Alignment.TopEnd).statusBarsPadding()
+                    .padding(top = 14.dp, end = 16.dp))
+        }
         PublishPill(Modifier.align(Alignment.BottomCenter).padding(bottom = 92.dp))
         GlassTabBar(tab, { tab = it }, glassLevel, backdrop, Modifier.align(Alignment.BottomCenter))
         // Editor overlays the list (not a screen replacement) so the
@@ -342,7 +347,7 @@ fun App(store: Store, activity: MainActivity) {
             EditorScreen(store, site, cookie!!, editing!!.first, editing!!.second,
                 onClose = { editing = null; refreshKey++ },
                 onDone = { msg -> editing = null; notice = msg; refreshKey++ },
-                onMinimize = { editing = null; refreshKey++ })
+                onMinimize = { editing = null; refreshKey++ }, glassLevel = glassLevel)
         }
         if (showSwitcher) {
             SitePickerSheet(store, sites, site,
@@ -390,7 +395,7 @@ fun PublishPill(modifier: Modifier = Modifier) {
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 Spacer(Modifier.width(8.dp))
                 TextButton(onClick = { PublishCenter.retry() }) { Text("重试", fontSize = 15.sp) }
-                IconButton(onClick = { PublishCenter.dismiss() }, modifier = Modifier.size(36.dp)) {
+                IconButton(onClick = { PublishCenter.dismiss() }, modifier = Modifier.size(44.dp)) {
                     Icon(Icons.Filled.Close, "关闭", Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -990,11 +995,10 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { LargeTitle("文章") }
-                IconButton(onClick = onWrite,
-                    modifier = Modifier.padding(end = 12.dp).size(44.dp)) {
-                    Icon(Icons.Outlined.EditNote, "写文章", Modifier.size(26.dp),
-                        tint = MaterialTheme.colorScheme.primary)
-                }
+                // Glass write button is hoisted to the App overlay (functional
+                // layer, outside the recorded backdrop): drawBackdrop inside
+                // layerBackdrop content samples itself and crashes.
+                Spacer(Modifier.size(60.dp))
             }
         }
         // Unpublished new-post drafts only (same card style, orange
@@ -1014,7 +1018,7 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                             .padding(horizontal = 8.dp, vertical = 3.dp))
                     IconButton(onClick = {
                         store.deleteDraft(draft.id); drafts = unpublishedDrafts()
-                    }, modifier = Modifier.size(36.dp)) {
+                    }, modifier = Modifier.size(44.dp)) {
                         Icon(Icons.Outlined.DeleteOutline, "删除草稿", Modifier.size(20.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -1046,7 +1050,10 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
         }
         items(posts ?: emptyList()) { post -> PostRow(post, onLongPress = { menuPost = post }) { onOpenPost(post) } }
     }
-    // Long-press menu sheet.
+    // iOS-style context menu (apple-design context-menus): the long-pressed
+    // card lifts above a dimmed/blurred backdrop, menu is a grouped
+    // frosted-glass card under it, label left / symbol right, destructive
+    // action separated in its own group.
     menuPost?.let { post ->
         val published = post.phase == "PUBLISHED"
         PostContextMenu(
@@ -1071,7 +1078,7 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
             onDelete = { confirmDelete = post; menuPost = null }
         )
     }
-    // In-app preview sheet from the list.
+    // In-app full-screen preview from the list (never external browser).
     previewPost?.let { (post, detail) ->
         PredictiveBackHandler(enabled = true) { flow ->
             try { flow.collect { } } catch (e: Exception) { }
@@ -1222,43 +1229,158 @@ fun SettingRow(icon: ImageVector, label: String, onClick: () -> Unit, destructiv
     }
 }
 
-/** Article long-press menu (v0.2.3 sheet): preview / edit / publish or
- *  unpublish / history / delete. */
-@OptIn(ExperimentalMaterial3Api::class)
+/** Liquid-glass circular toolbar button (functional layer, Kyant0 backdrop,
+ *  follows the 无/标准/极致 glass setting like the tab bar). */
+@Composable
+fun GlassCircleButton(glassLevel: Int, backdrop: Backdrop,
+                      onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val dark = isSystemInDarkTheme()
+    val shape = CircleShape
+    var m = modifier.size(44.dp)
+    m = if (glassLevel == 0) {
+        m.shadow(10.dp, shape).clip(shape)
+            .background(if (dark) Color(0xFF1C1C1E) else Color.White)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), shape)
+    } else {
+        m.drawBackdrop(
+            backdrop = backdrop,
+            shape = { shape },
+            effects = {
+                vibrancy()
+                if (glassLevel == 2) {
+                    blur(6f.dp.toPx())
+                    lens(24f.dp.toPx(), 32f.dp.toPx(), depthEffect = true, chromaticAberration = true)
+                } else {
+                    blur(10f.dp.toPx())
+                    lens(18f.dp.toPx(), 22f.dp.toPx())
+                }
+            },
+            highlight = { Highlight.Default.copy(alpha = if (glassLevel == 2) 1f else 0.8f) },
+            shadow = { Shadow.Default },
+            innerShadow = if (glassLevel == 2) ({ InnerShadow(radius = 8.dp, alpha = 0.6f) }) else null,
+            onDrawSurface = {
+                drawRect(if (dark) Color(0xFF121212).copy(alpha = 0.35f)
+                         else Color(0xFFFAFAFA).copy(alpha = 0.4f))
+            }
+        )
+    }
+    Box(m.clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(Icons.Outlined.EditNote, "写文章", Modifier.size(23.dp),
+            tint = MaterialTheme.colorScheme.primary)
+    }
+}
+
+/** iOS context menu: lifted card preview + grouped frosted menu. */
 @Composable
 fun PostContextMenu(post: PostItem, published: Boolean, glassLevel: Int,
                     backdrop: Backdrop, onDismiss: () -> Unit,
                     onPreview: () -> Unit, onEdit: () -> Unit,
                     onTogglePublish: () -> Unit, onHistory: () -> Unit,
                     onDelete: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
-        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
-            Text(post.title, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(12.dp))
-            @Composable
-            fun Row2(label: String, icon: ImageVector, danger: Boolean = false,
-                     onClick: () -> Unit) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                    .clickable(onClick = onClick),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Icon(icon, null, Modifier.size(24.dp),
-                        tint = if (danger) MaterialTheme.colorScheme.error
-                               else MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(18.dp))
-                    Text(label, fontSize = 19.sp,
-                        color = if (danger) MaterialTheme.colorScheme.error
-                                else MaterialTheme.colorScheme.onSurface)
+    val dark = isSystemInDarkTheme()
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val scale by animateFloatAsState(
+        targetValue = if (shown) 1f else 0.92f,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+        label = "ctxScale")
+    val alpha by animateFloatAsState(
+        targetValue = if (shown) 1f else 0f,
+        animationSpec = tween(220, easing = EaseOutCubic), label = "ctxAlpha")
+    Dialog(onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = if (dark) 0.45f else 0.28f))
+            .clickable(onClick = onDismiss)
+            .padding(horizontal = 28.dp),
+            contentAlignment = Alignment.Center) {
+            Column(
+                Modifier.fillMaxWidth().widthIn(max = 360.dp)
+                    .graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha }
+                    .clickable(enabled = false) { }
+            ) {
+                // Lifted preview of the pressed card.
+                Column(Modifier.fillMaxWidth()
+                    .shadow(28.dp, RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(post.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f), maxLines = 2,
+                            overflow = TextOverflow.Ellipsis)
+                        Text(if (published) "已发布" else "草稿", fontSize = 12.sp,
+                            color = if (published) Color(0xFF34C759) else Color(0xFFFF9500),
+                            modifier = Modifier.clip(CircleShape)
+                                .background((if (published) Color(0xFF34C759) else Color(0xFFFF9500))
+                                    .copy(alpha = 0.14f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp))
+                    }
+                    if (post.excerpt.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(post.excerpt, fontSize = 15.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("${post.publishTime}  ·  访问 ${post.visits}  ·  评论 ${post.comments}",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            }
-            Row2("预览", Icons.Outlined.Visibility, onClick = onPreview)
-            Row2("编辑", Icons.Outlined.Edit, onClick = onEdit)
-            if (published) Row2("取消发布", Icons.Outlined.VisibilityOff, onClick = onTogglePublish)
-            else Row2("发布", Icons.Outlined.Publish, onClick = onTogglePublish)
-            Row2("历史版本", Icons.Outlined.History, onClick = onHistory)
-            Row2("删除文章", Icons.Outlined.DeleteOutline, danger = true, onClick = onDelete)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onDismiss) { Text("取消", fontSize = 17.sp) }
+                Spacer(Modifier.height(12.dp))
+                // Grouped frosted menu card.
+                val menuShape = RoundedCornerShape(18.dp)
+                var menuModifier = Modifier.fillMaxWidth()
+                // Dialog = separate window; backdrop sampling is unsafe here.
+                // Regular frosted material per apple-design (text-heavy surface).
+                menuModifier = menuModifier.shadow(24.dp, menuShape).clip(menuShape)
+                    .background(if (dark) Color(0xFF2C2C2E).copy(alpha = 0.96f)
+                                else Color.White.copy(alpha = 0.96f))
+                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), menuShape)
+                Column(menuModifier) {
+                    @Composable
+                    fun Row2(label: String, icon: ImageVector, danger: Boolean = false,
+                             onClick: () -> Unit) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                            .clickable(onClick = onClick)
+                            .padding(horizontal = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(label, fontSize = 17.sp,
+                                color = if (danger) MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f))
+                            Icon(icon, null, Modifier.size(21.dp),
+                                tint = if (danger) MaterialTheme.colorScheme.error
+                                       else MaterialTheme.colorScheme.onSurface)
+                        }
+                    }
+                    @Composable
+                    fun Sep() = HorizontalDivider(
+                        Modifier.padding(start = 18.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    Row2("预览", Icons.Outlined.Visibility, onClick = onPreview); Sep()
+                    Row2("编辑", Icons.Outlined.Edit, onClick = onEdit); Sep()
+                    if (published) Row2("取消发布", Icons.Outlined.VisibilityOff, onClick = onTogglePublish)
+                    else Row2("发布", Icons.Outlined.Publish, onClick = onTogglePublish)
+                    Sep()
+                    Row2("历史版本", Icons.Outlined.History, onClick = onHistory)
+                }
+                Spacer(Modifier.height(10.dp))
+                // Destructive group, separated like iOS.
+                val delShape = RoundedCornerShape(18.dp)
+                var delModifier = Modifier.fillMaxWidth()
+                delModifier = delModifier.shadow(24.dp, delShape).clip(delShape)
+                    .background(if (dark) Color(0xFF2C2C2E).copy(alpha = 0.96f)
+                                else Color.White.copy(alpha = 0.96f))
+                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), delShape)
+                Row(delModifier.heightIn(min = 52.dp).clickable(onClick = onDelete)
+                    .padding(horizontal = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("删除文章", fontSize = 17.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f))
+                    Icon(Icons.Outlined.DeleteOutline, null, Modifier.size(21.dp),
+                        tint = MaterialTheme.colorScheme.error)
+                }
             }
         }
     }
