@@ -134,7 +134,7 @@ class MainActivity : ComponentActivity() {
 
     fun authenticate(onSuccess: () -> Unit, onFail: () -> Unit) {
         val prompt = BiometricPrompt.Builder(this)
-            .setTitle("解锁 Halo 管理")
+            .setTitle("解锁 Halo Studio")
             .setSubtitle("使用指纹验证身份")
             .setNegativeButton("取消", ContextCompat.getMainExecutor(this)) { _, _ -> onFail() }
             .build()
@@ -631,7 +631,7 @@ fun LoginScreen(
             .navigationBarsPadding().padding(vertical = 24.dp),
         verticalArrangement = Arrangement.Center
     ) {
-        Text("Halo 管理", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
+        Text("Halo Studio", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
         Text("登录你的博客后台", fontSize = 17.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(28.dp))
 
@@ -1044,7 +1044,55 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                     modifier = Modifier.padding(horizontal = 20.dp))
             }
         }
-        items(posts ?: emptyList()) { post -> PostRow(post) { onOpenPost(post) } }
+        items(posts ?: emptyList()) { post -> PostRow(post, onLongPress = { menuPost = post }) { onOpenPost(post) } }
+    }
+    // Long-press menu sheet.
+    menuPost?.let { post ->
+        val published = post.phase == "PUBLISHED"
+        PostContextMenu(
+            post = post, published = published,
+            glassLevel = glassLevel, backdrop = backdrop,
+            onDismiss = { menuPost = null },
+            onPreview = {
+                menuPost = null
+                scope.launch {
+                    try {
+                        val detail = HaloApi.postDetail(site.url, cookie, post)
+                        previewPost = post to detail
+                    } catch (e: Exception) { error = HaloApi.friendlyError(e) }
+                }
+            },
+            onEdit = { menuPost = null; onOpenPost(post) },
+            onTogglePublish = {
+                if (published) menuAction { HaloApi.unpublishPost(site.url, cookie, post.name) }
+                else menuAction { HaloApi.publishPost(site.url, cookie, post.name) }
+            },
+            onHistory = { menuPost = null; onOpenPost(post) },
+            onDelete = { confirmDelete = post; menuPost = null }
+        )
+    }
+    // In-app preview sheet from the list.
+    previewPost?.let { (post, detail) ->
+        PredictiveBackHandler(enabled = true) { flow ->
+            try { flow.collect { } } catch (e: Exception) { }
+            previewPost = null
+        }
+        val bodyHtml = if (detail.rawType == "markdown" || detail.content.isBlank())
+            com.mohamedrejeb.richeditor.model.RichTextState()
+                .setMarkdown(detail.raw).toHtml()
+        else detail.content
+        Box(Modifier.fillMaxSize()) {
+            ArticlePreview(
+                title = post.title,
+                meta = listOf(post.publishTime,
+                    if (post.phase == "PUBLISHED") "已发布" else "草稿")
+                    .joinToString(" · "),
+                cover = PostSettings.fromPostJson(detail.postJson).cover,
+                bodyHtml = bodyHtml,
+                baseUrl = site.url,
+                onClose = { previewPost = null }
+            )
+        }
     }
     confirmDelete?.let { post ->
         AlertDialog(
@@ -1171,5 +1219,47 @@ fun SettingRow(icon: ImageVector, label: String, onClick: () -> Unit, destructiv
             color = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f))
         Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** Article long-press menu (v0.2.3 sheet): preview / edit / publish or
+ *  unpublish / history / delete. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PostContextMenu(post: PostItem, published: Boolean, glassLevel: Int,
+                    backdrop: Backdrop, onDismiss: () -> Unit,
+                    onPreview: () -> Unit, onEdit: () -> Unit,
+                    onTogglePublish: () -> Unit, onHistory: () -> Unit,
+                    onDelete: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+            Text(post.title, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(12.dp))
+            @Composable
+            fun Row2(label: String, icon: ImageVector, danger: Boolean = false,
+                     onClick: () -> Unit) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .clickable(onClick = onClick),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(icon, null, Modifier.size(24.dp),
+                        tint = if (danger) MaterialTheme.colorScheme.error
+                               else MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(18.dp))
+                    Text(label, fontSize = 19.sp,
+                        color = if (danger) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.onSurface)
+                }
+            }
+            Row2("预览", Icons.Outlined.Visibility, onClick = onPreview)
+            Row2("编辑", Icons.Outlined.Edit, onClick = onEdit)
+            if (published) Row2("取消发布", Icons.Outlined.VisibilityOff, onClick = onTogglePublish)
+            else Row2("发布", Icons.Outlined.Publish, onClick = onTogglePublish)
+            Row2("历史版本", Icons.Outlined.History, onClick = onHistory)
+            Row2("删除文章", Icons.Outlined.DeleteOutline, danger = true, onClick = onDelete)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onDismiss) { Text("取消", fontSize = 17.sp) }
+            }
+        }
     }
 }
