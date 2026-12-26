@@ -7,11 +7,26 @@ import androidx.activity.compose.setContent
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.CancellationSignal
-import androidx.compose.foundation.Image
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.EaseOutCubic
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -30,12 +45,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -84,7 +103,21 @@ fun HaloTheme(content: @Composable () -> Unit) {
         onSurfaceVariant = Color(0xFF636366), outlineVariant = Color(0xFFD1D1D6),
         error = Color(0xFFD70015), onError = Color.White
     )
-    MaterialTheme(colorScheme = scheme) {
+    // System default font throughout (no bundled/custom typeface), sizes
+    // and weights follow the Apple type scale.
+    val typography = Typography(
+        displayLarge = TextStyle(fontFamily = FontFamily.Default, fontSize = 34.sp, fontWeight = FontWeight.Bold),
+        headlineLarge = TextStyle(fontFamily = FontFamily.Default, fontSize = 28.sp, fontWeight = FontWeight.Bold),
+        headlineMedium = TextStyle(fontFamily = FontFamily.Default, fontSize = 22.sp, fontWeight = FontWeight.Bold),
+        titleLarge = TextStyle(fontFamily = FontFamily.Default, fontSize = 22.sp, fontWeight = FontWeight.Bold),
+        titleMedium = TextStyle(fontFamily = FontFamily.Default, fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
+        bodyLarge = TextStyle(fontFamily = FontFamily.Default, fontSize = 17.sp, fontWeight = FontWeight.Normal),
+        bodyMedium = TextStyle(fontFamily = FontFamily.Default, fontSize = 15.sp, fontWeight = FontWeight.Normal),
+        bodySmall = TextStyle(fontFamily = FontFamily.Default, fontSize = 13.sp, fontWeight = FontWeight.Normal),
+        labelLarge = TextStyle(fontFamily = FontFamily.Default, fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+        labelSmall = TextStyle(fontFamily = FontFamily.Default, fontSize = 12.sp, fontWeight = FontWeight.Normal)
+    )
+    MaterialTheme(colorScheme = scheme, typography = typography) {
         Surface(color = scheme.background, contentColor = scheme.onBackground) { content() }
     }
 }
@@ -93,9 +126,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val store = Store(this)
-        // Collapse duplicate local drafts saved by older versions;
+        // Legacy local drafts of existing posts become history versions;
         // saved sites and login sessions are untouched by the upgrade.
-        store.dedupeDrafts()
+        store.migrateDraftsToVersions()
         setContent { HaloTheme { App(store, this) } }
     }
 
@@ -158,6 +191,20 @@ fun App(store: Store, activity: MainActivity) {
         showSwitcher = false
     }
 
+
+    // Open a server post in the editor. If this session left unsaved local
+    // edits for the same article, resume them; older copies live in the
+    // article's history versions inside the editor.
+    fun openPost(item: PostItem) {
+        scope.launch {
+            try {
+                val detail = HaloApi.postDetail(site.url, cookie!!, item)
+                val local = store.drafts(site.url).firstOrNull { it.postName == item.name }
+                editing = detail to local
+            } catch (e: Exception) { notice = e.message }
+        }
+    }
+
     // Fingerprint unlock only on cold start (first open): once unlocked the
     // app stays unlocked when backgrounded and resumed. Prompt from the
     // first ON_RESUME so the prompt does not race onResume and fail silently;
@@ -185,7 +232,7 @@ fun App(store: Store, activity: MainActivity) {
 
     // Predictive back: from any tab, gesture previews shrinking toward home.
     var backProgress by remember { mutableFloatStateOf(0f) }
-    PredictiveBackHandler(enabled = cookie != null && unlocked && tab != Tab.Home && editing == null) { flow ->
+    PredictiveBackHandler(enabled = cookie != null && unlocked && tab != Tab.Home && editing == null && !showSwitcher) { flow ->
         try {
             flow.collect { backProgress = it.progress }
             tab = Tab.Home
@@ -218,39 +265,40 @@ fun App(store: Store, activity: MainActivity) {
         return
     }
 
-    if (editing != null) {
-        EditorScreen(store, site, cookie!!, editing!!.first, editing!!.second,
-            onClose = { editing = null; refreshKey++ },
-            onDone = { msg -> editing = null; notice = msg; refreshKey++ },
-            onMinimize = { editing = null; refreshKey++ })
-        return
-    }
-
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)
             .graphicsLayer {
                 val p = backProgress
-                scaleX = 1f - 0.06f * p; scaleY = 1f - 0.06f * p
-                alpha = 1f - 0.25f * p
-                translationX = 48f * p
+                scaleX = 1f - 0.08f * p; scaleY = 1f - 0.08f * p
+                alpha = 1f - 0.12f * p
+                translationX = size.width * 0.38f * p
             }) {
-            when (tab) {
+            // Page transition: fade + a short directional drift in the
+            // direction of travel (280ms easeOut, no bounce), matching the
+            // sliding capsule. Content stays inside the recorded backdrop
+            // layer, so the glass bar refracts the transitioning page.
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = {
+                    val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                    (fadeIn(tween(280, easing = EaseOutCubic)) +
+                        slideInHorizontally(tween(300, easing = EaseOutCubic)) {
+                            dir * it / 20
+                        }) togetherWith
+                        (fadeOut(tween(180, easing = EaseOutCubic)) +
+                            slideOutHorizontally(tween(220, easing = EaseOutCubic)) {
+                                -dir * it / 24
+                            })
+                },
+                label = "tabPage"
+            ) { currentTab ->
+            when (currentTab) {
                 Tab.Home -> HomeScreen(site, cookie!!, refreshKey,
                     onWrite = { editing = null to null },
-                    onOpenPost = { item ->
-                        scope.launch {
-                            try { editing = HaloApi.postDetail(site.url, cookie!!, item) to null }
-                            catch (e: Exception) { notice = e.message }
-                        }
-                    })
-                Tab.Posts -> PostsScreen(store, site, cookie!!, refreshKey,
+                    onOpenPost = { openPost(it) })
+                Tab.Posts -> PostsScreen(store, site, cookie!!, refreshKey, glassLevel, backdrop,
                     onWrite = { editing = null to null },
-                    onOpenPost = { item ->
-                        scope.launch {
-                            try { editing = HaloApi.postDetail(site.url, cookie!!, item) to null }
-                            catch (e: Exception) { notice = e.message }
-                        }
-                    },
+                    onOpenPost = { openPost(it) },
                     onOpenDraft = { draft -> editing = null to draft })
                 Tab.Comments -> Placeholder("评论", "评论审核、回复与删除将在里程碑 3 上线", Icons.Outlined.ChatBubbleOutline)
                 Tab.Files -> Placeholder("附件", "附件浏览、上传与删除将在里程碑 3 上线", Icons.Outlined.FolderOpen)
@@ -264,6 +312,7 @@ fun App(store: Store, activity: MainActivity) {
                         if (next != null) switchTo(next) else cookie = null
                     },
                     onSwitchSite = { showSwitcher = true })
+            }
             }
         }
         if (notice != null) {
@@ -286,6 +335,15 @@ fun App(store: Store, activity: MainActivity) {
         }
         PublishPill(Modifier.align(Alignment.BottomCenter).padding(bottom = 92.dp))
         GlassTabBar(tab, { tab = it }, glassLevel, backdrop, Modifier.align(Alignment.BottomCenter))
+        // Editor overlays the list (not a screen replacement) so the
+        // predictive-back swipe reveals the list behind the shrinking
+        // editor card — the follow-the-finger depth iOS/ColorOS expect.
+        if (editing != null) {
+            EditorScreen(store, site, cookie!!, editing!!.first, editing!!.second,
+                onClose = { editing = null; refreshKey++ },
+                onDone = { msg -> editing = null; notice = msg; refreshKey++ },
+                onMinimize = { editing = null; refreshKey++ })
+        }
         if (showSwitcher) {
             SitePickerSheet(store, sites, site,
                 onDismiss = { showSwitcher = false },
@@ -386,13 +444,24 @@ fun GlassTabBar(current: Tab, onSelect: (Tab) -> Unit, glassLevel: Int,
             onDrawSurface = { drawRect(containerColor) }
         )
     }
-    // Selected item is one elongated capsule under the items, wrapping
-    // icon + label (iPhone tab bar proportions).
+    // Selected capsule slides to the target tab (spring, ~300ms, critically
+    // damped enough to stay calm; apple-design motion: purposeful, brief,
+    // cancellable). It is a single absolutely-positioned capsule under the
+    // items, so the liquid-glass drawBackdrop simply re-samples the recorded
+    // content layer at its animated position each frame.
     val selectedIndex = Tab.entries.indexOf(current)
+    val animatedIndex by animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = spring(
+            dampingRatio = 0.86f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "tabCapsule"
+    )
     BoxWithConstraints(barModifier.padding(horizontal = 5.dp, vertical = 4.dp)) {
         val itemWidth = maxWidth / Tab.entries.size
         var capsuleModifier: Modifier = Modifier
-            .offset(x = itemWidth * selectedIndex)
+            .offset(x = itemWidth * animatedIndex)
             .width(itemWidth)
             .height(48.dp)
         capsuleModifier = if (glassLevel > 0) {
@@ -421,13 +490,32 @@ fun GlassTabBar(current: Tab, onSelect: (Tab) -> Unit, glassLevel: Int,
         Row(horizontalArrangement = Arrangement.SpaceEvenly) {
             Tab.entries.forEach { t ->
                 val selected = t == current
-                val tint = if (selected) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant
+                val tint by animateColorAsState(
+                    targetValue = if (selected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    animationSpec = tween(260, easing = EaseOutCubic),
+                    label = "tabTint"
+                )
+                val iconScale by animateFloatAsState(
+                    targetValue = if (selected) 1.08f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
+                    label = "tabIconScale"
+                )
+                val contentAlpha by animateFloatAsState(
+                    targetValue = if (selected) 1f else 0.82f,
+                    animationSpec = tween(260, easing = EaseOutCubic),
+                    label = "tabAlpha"
+                )
                 Column(
                     Modifier.weight(1f).height(48.dp)
                         .clip(RoundedCornerShape(percent = 50))
                         .clickable { onSelect(t) }
-                        .padding(vertical = 4.dp),
+                        .padding(vertical = 4.dp)
+                        .graphicsLayer {
+                            scaleX = iconScale; scaleY = iconScale
+                            alpha = contentAlpha
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Icon(t.icon, t.label, Modifier.size(22.dp), tint = tint)
@@ -480,6 +568,59 @@ fun LoginScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var showPicker by remember { mutableStateOf(false) }
     var passwordVisible by remember { mutableStateOf(false) }
+    val hasSite = sites.any { it.url.isNotBlank() } && site.url.isNotBlank()
+
+    if (!hasSite) {
+        // True empty state (apple-design onboarding/feedback: an empty
+        // screen invites the next action). No fake site card, no login
+        // form until a real blog has been added.
+        Column(
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+                .imePadding().verticalScroll(rememberScrollState())
+                .padding(horizontal = 28.dp).statusBarsPadding()
+                .navigationBarsPadding().padding(vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Box(
+                Modifier.size(96.dp).clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surface),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Outlined.Language, null, Modifier.size(48.dp),
+                    tint = MaterialTheme.colorScheme.primary)
+            }
+            Spacer(Modifier.height(24.dp))
+            Text("添加你的博客", fontSize = 28.sp, fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground)
+            Spacer(Modifier.height(10.dp))
+            Text("连接你的 Halo 博客后，就能在这里写文章、管理评论和附件。先添加博客地址，再登录管理员账号。",
+                fontSize = 15.sp, lineHeight = 22.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(28.dp))
+            Button(
+                onClick = { showPicker = true },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().height(54.dp)
+            ) {
+                Icon(Icons.Filled.Add, null, Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("添加博客", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(12.dp))
+            Text("添加后在这里输入管理员账号登录，密码不会保存在手机上。",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (showPicker) {
+            SitePickerSheet(store, sites, site,
+                onDismiss = { showPicker = false },
+                onPick = { onSiteChange(it); showPicker = false },
+                onSitesChanged = onSitesChanged,
+                startAdding = true)
+        }
+        return
+    }
+
     BoxWithConstraints(
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
             .imePadding().verticalScroll(rememberScrollState())
@@ -591,20 +732,41 @@ fun LoginScreen(
 @Composable
 fun SitePickerSheet(
     store: Store, sites: List<Site>, current: Site,
-    onDismiss: () -> Unit, onPick: (Site) -> Unit, onSitesChanged: () -> Unit
+    onDismiss: () -> Unit, onPick: (Site) -> Unit, onSitesChanged: () -> Unit,
+    startAdding: Boolean = false
 ) {
     val scope = rememberCoroutineScope()
-    var adding by remember { mutableStateOf(false) }
+    // Only real saved sites: a blank-url placeholder is never listed, and
+    // with no sites the sheet is just the add form (single short task,
+    // apple-design sheets/modality), no site rows or login badges.
+    val all = (sites + current).filter { it.url.isNotBlank() }.distinctBy { it.url }
+    var adding by remember { mutableStateOf(startAdding || all.isEmpty()) }
     var address by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val all = (listOf(current) + sites).distinctBy { it.url }
+
+    // Back gesture closes the sheet, never the screen behind it.
+    PredictiveBackHandler(enabled = true) { flow ->
+        try {
+            flow.collect { }
+            onDismiss()
+        } catch (e: Exception) {
+            // gesture cancelled, sheet stays
+        }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
         Column(Modifier.imePadding().verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp).padding(bottom = 36.dp)) {
-            Text("选择博客", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(if (all.isEmpty()) "添加博客" else "选择博客",
+                fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            if (all.isEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text("输入你的 Halo 博客地址，校验通过后就能登录管理。",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Spacer(Modifier.height(16.dp))
+            if (all.isNotEmpty()) {
             Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
                 all.forEachIndexed { i, s ->
                     Row(
@@ -638,6 +800,7 @@ fun SitePickerSheet(
                 }
             }
             Spacer(Modifier.height(16.dp))
+            }
             if (!adding) {
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(20.dp))
@@ -749,11 +912,18 @@ fun StatCard(label: String, value: Int, icon: ImageVector, modifier: Modifier = 
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PostRow(post: PostItem, onClick: () -> Unit = {}) {
+fun PostRow(post: PostItem, onLongPress: (() -> Unit)? = null, onClick: () -> Unit = {}) {
+    val haptics = LocalHapticFeedback.current
     Column(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth()
         .clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)
-        .clickable { onClick() }.padding(16.dp)) {
+        .combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongPress?.let { action ->
+                { haptics.performHapticFeedback(HapticFeedbackType.LongPress); action() }
+            }
+        ).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(post.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -777,18 +947,44 @@ fun PostRow(post: PostItem, onClick: () -> Unit = {}) {
 
 @Composable
 fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
+                glassLevel: Int, backdrop: Backdrop,
                 onWrite: () -> Unit, onOpenPost: (PostItem) -> Unit,
                 onOpenDraft: (LocalDraft) -> Unit) {
     var posts by remember { mutableStateOf<List<PostItem>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    // Local drafts are merged into the list as cards in the same style
-    // (orange 本地草稿 badge, tap to continue, trash to delete); the store
-    // keeps one draft per article so duplicates do not pile up.
-    var drafts by remember { mutableStateOf(store.drafts(site.url)) }
+    var menuPost by remember { mutableStateOf<PostItem?>(null) }
+    var confirmDelete by remember { mutableStateOf<PostItem?>(null) }
+    var menuBusy by remember { mutableStateOf(false) }
+    var previewPost by remember { mutableStateOf<Pair<PostItem, PostDetail>?>(null) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    fun reload() {
+        scope.launch {
+            try { posts = HaloApi.posts(site.url, cookie, 1, 50).second }
+            catch (e: Exception) { error = HaloApi.friendlyError(e) }
+        }
+    }
+    fun menuAction(action: suspend () -> Unit) {
+        menuPost = null; menuBusy = true
+        scope.launch {
+            try { action(); reload() }
+            catch (e: Exception) { error = HaloApi.friendlyError(e) }
+            menuBusy = false
+        }
+    }
+    // Only unpublished new-post drafts get a list entry. Local copies of
+    // existing articles live in that article's history versions instead,
+    // so the list shows server posts without duplicate draft cards.
+    fun unpublishedDrafts() = store.drafts(site.url).filter { it.postName == null }
+    var drafts by remember { mutableStateOf(unpublishedDrafts()) }
     LaunchedEffect(site.url, refreshKey) {
-        drafts = store.drafts(site.url)
-        try { posts = HaloApi.posts(site.url, cookie, 1, 50).second }
-        catch (e: Exception) { error = e.message }
+        drafts = unpublishedDrafts()
+        try {
+            val fetched = HaloApi.posts(site.url, cookie, 1, 50).second
+            posts = fetched
+            store.migrateTitleMatchedDrafts(site.url, fetched.map { it.name to it.title })
+            drafts = unpublishedDrafts()
+        } catch (e: Exception) { error = e.message }
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item {
@@ -801,7 +997,8 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 }
             }
         }
-        // Local drafts, merged into the list (same card style).
+        // Unpublished new-post drafts only (same card style, orange
+        // 未发布草稿 badge, tap to continue, trash to delete).
         items(drafts) { draft ->
             Column(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth()
                 .clip(RoundedCornerShape(20.dp))
@@ -811,12 +1008,12 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                     Text(draft.title.ifBlank { "无标题草稿" }, fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("本地草稿", fontSize = 12.sp, color = Color(0xFFFF9500),
+                    Text("未发布草稿", fontSize = 12.sp, color = Color(0xFFFF9500),
                         modifier = Modifier.clip(CircleShape)
                             .background(Color(0xFFFF9500).copy(alpha = 0.14f))
                             .padding(horizontal = 8.dp, vertical = 3.dp))
                     IconButton(onClick = {
-                        store.deleteDraft(draft.id); drafts = store.drafts(site.url)
+                        store.deleteDraft(draft.id); drafts = unpublishedDrafts()
                     }, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Outlined.DeleteOutline, "删除草稿", Modifier.size(20.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -847,7 +1044,24 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                     modifier = Modifier.padding(horizontal = 20.dp))
             }
         }
-        items(posts ?: emptyList()) { PostRow(it) { onOpenPost(it) } }
+        items(posts ?: emptyList()) { post -> PostRow(post) { onOpenPost(post) } }
+    }
+    confirmDelete?.let { post ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("删除这篇文章？") },
+            text = { Text("「${post.title}」将从博客删除，此操作不可恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = null
+                    menuAction { HaloApi.deletePost(site.url, cookie, post.name) }
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = null }) { Text("取消") }
+            },
+            shape = RoundedCornerShape(24.dp)
+        )
     }
 }
 
