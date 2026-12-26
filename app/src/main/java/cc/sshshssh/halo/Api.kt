@@ -4,7 +4,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.io.OutputStreamWriter
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -32,6 +37,32 @@ data class Overview(val posts: Int, val comments: Int, val attachments: Int, val
 
 class ApiException(message: String) : Exception(message)
 
+/** Article settings mirroring the Halo console: cover, excerpt, pinned,
+ *  allow-comment and visibility, alongside slug/categories/tags. */
+data class PostSettings(
+    val cover: String = "",
+    val excerptAuto: Boolean = true,
+    val excerptRaw: String = "",
+    val pinned: Boolean = false,
+    val allowComment: Boolean = true,
+    val visible: String = "PUBLIC" // PUBLIC | INTERNAL | PRIVATE
+) {
+    companion object {
+        fun fromPostJson(postJson: JSONObject?): PostSettings {
+            val spec = postJson?.optJSONObject("spec") ?: return PostSettings()
+            val excerpt = spec.optJSONObject("excerpt")
+            return PostSettings(
+                cover = spec.optString("cover"),
+                excerptAuto = excerpt?.optBoolean("autoGenerate", true) ?: true,
+                excerptRaw = excerpt?.optString("raw") ?: "",
+                pinned = spec.optBoolean("pinned"),
+                allowComment = spec.optBoolean("allowComment", true),
+                visible = spec.optString("visible", "PUBLIC").ifBlank { "PUBLIC" }
+            )
+        }
+    }
+}
+
 object HaloApi {
     private const val UA = "Mozilla/5.0 (Linux; Android 14) HaloAdmin/0.1"
 
@@ -47,6 +78,13 @@ object HaloApi {
             instanceFollowRedirects = false
             setRequestProperty("User-Agent", UA)
             setRequestProperty("Accept", "application/json, text/html")
+            // Never reuse a pooled keep-alive socket: the Cloudflare tunnel
+            // closes idle connections, and HttpURLConnection happily reuses
+            // the dead socket for the next write, surfacing as
+            // "Software caused connection abort" on publish. A fresh
+            // connection per request costs ~one RTT and is reliable.
+            setRequestProperty("Connection", "close")
+            setRequestProperty("Accept-Encoding", "identity")
             if (cookie != null) setRequestProperty("Cookie", cookie)
         }
 
@@ -191,16 +229,53 @@ object HaloApi {
         cookie.split(";").map { it.trim() }.firstOrNull { it.startsWith("XSRF-TOKEN=") }
             ?.substringAfter('=')?.let { java.net.URLDecoder.decode(it, "UTF-8") }
 
+    /** Map raw network exceptions to plain Chinese the pill can show. */
+    fun friendlyError(e: Exception): String = when (e) {
+        is ApiException -> e.message ?: "操作失败"
+        is SocketTimeoutException -> "网络超时，草稿已保留，点重试"
+        is SocketException -> "网络连接中断，草稿已保留，点重试"
+        is UnknownHostException -> "连不上博客，请检查网络或博客地址"
+        is SSLException -> "安全连接失败，请检查网络后重试"
+        is IOException -> "网络异常，草稿已保留，点重试"
+        else -> e.message ?: "操作失败，草稿已保留"
+    }
+
     private fun requestJson(method: String, url: String, cookie: String, body: JSONObject?): JSONObject {
+        // Transient connection aborts (tunnel/NAT closing sockets) are
+        // retried on a fresh connection with backoff. PUT publish/update
+        // are idempotent; POST create reuses the same slug, so a duplicate
+        // attempt after a lost response is rejected by the server instead
+        // of creating a second article.
+        var lastError: Exception? = null
+        repeat(3) { attempt ->
+            try {
+                return requestJsonOnce(method, url, cookie, body)
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < 2) Thread.sleep(600L * (attempt + 1))
+            }
+        }
+        throw ApiException(friendlyError(lastError ?: IOException("network")))
+    }
+
+    private fun requestJsonOnce(method: String, url: String, cookie: String, body: JSONObject?): JSONObject {
         // Writes (save/publish) get a generous timeout: a slow server or a
         // large post must not surface as a spurious publish timeout.
         val c = conn(url, cookie, readTimeoutMs = 60000)
         c.requestMethod = method
         xsrf(cookie)?.let { c.setRequestProperty("X-XSRF-TOKEN", it) }
         if (body != null) {
+            val bytes = body.toString().toByteArray(Charsets.UTF_8)
             c.doOutput = true
+            c.setFixedLengthStreamingMode(bytes.size)
             c.setRequestProperty("Content-Type", "application/json")
-            c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            c.outputStream.use { it.write(bytes) }
+        } else if (method == "PUT" || method == "POST") {
+            // Publish/unpublish carry no body; send an explicit
+            // Content-Length: 0 so proxies/tunnels don't hang or abort.
+            c.doOutput = true
+            c.setFixedLengthStreamingMode(0)
+            c.outputStream.use { }
         }
         val text = read(c)
         if (c.responseCode == 302 || c.responseCode == 401 || c.responseCode == 403)
@@ -312,7 +387,8 @@ object HaloApi {
     private fun postPayload(
         detail: PostDetail?, title: String, slug: String,
         categories: List<String>, tags: List<String>,
-        raw: String, content: String, rawType: String
+        raw: String, content: String, rawType: String,
+        settings: PostSettings = PostSettings()
     ): JSONObject {
         val post = detail?.postJson?.let { JSONObject(it.toString()) } ?: JSONObject()
             .put("apiVersion", "content.halo.run/v1alpha1")
@@ -331,6 +407,13 @@ object HaloApi {
         if (!spec.has("priority")) spec.put("priority", 0)
         if (!spec.has("excerpt")) spec.put("excerpt",
             JSONObject().put("autoGenerate", true).put("raw", ""))
+        spec.put("cover", settings.cover)
+        spec.put("pinned", settings.pinned)
+        spec.put("allowComment", settings.allowComment)
+        spec.put("visible", settings.visible)
+        spec.put("excerpt", JSONObject()
+            .put("autoGenerate", settings.excerptAuto)
+            .put("raw", if (settings.excerptAuto) "" else settings.excerptRaw))
         spec.put("categories", JSONArray(categories))
         spec.put("tags", JSONArray(tags))
         if (!spec.has("htmlMetas")) spec.put("htmlMetas", JSONArray())
@@ -344,9 +427,10 @@ object HaloApi {
     suspend fun savePost(
         base: String, cookie: String, detail: PostDetail?,
         title: String, slug: String, categories: List<String>, tags: List<String>,
-        raw: String, content: String, rawType: String
+        raw: String, content: String, rawType: String,
+        settings: PostSettings = PostSettings()
     ): String = withContext(Dispatchers.IO) {
-        val payload = postPayload(detail, title, slug, categories, tags, raw, content, rawType)
+        val payload = postPayload(detail, title, slug, categories, tags, raw, content, rawType, settings)
         val resp = if (detail == null)
             requestJson("POST", "$base/apis/api.console.halo.run/v1alpha1/posts", cookie, payload)
         else
@@ -366,6 +450,13 @@ object HaloApi {
         withContext(Dispatchers.IO) {
             requestJson("PUT",
                 "$base/apis/api.console.halo.run/v1alpha1/posts/$name/unpublish", cookie, null)
+        }
+    }
+
+    suspend fun deletePost(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            requestJson("DELETE",
+                "$base/apis/content.halo.run/v1alpha1/posts/$name", cookie, null)
         }
     }
 
