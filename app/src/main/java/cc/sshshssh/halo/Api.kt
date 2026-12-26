@@ -1,5 +1,6 @@
 package cc.sshshssh.halo
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -241,6 +242,9 @@ object HaloApi {
 
     /** Map raw network exceptions to plain Chinese the pill can show. */
     fun friendlyError(e: Exception): String = when (e) {
+        // Never leak coroutine internals to the user (v0.2.5 screenshot:
+        // "The coroutine was canceled because it left the composition").
+        is CancellationException -> "操作被中断，草稿已保留，点重试"
         is ApiException -> e.message ?: "操作失败"
         is SocketTimeoutException -> "网络超时，草稿已保留，点重试"
         is SocketException -> "网络连接中断，草稿已保留，点重试"

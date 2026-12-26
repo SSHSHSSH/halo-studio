@@ -6,6 +6,8 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +48,7 @@ import com.mohamedrejeb.richeditor.model.HeadingStyle
 import com.mohamedrejeb.richeditor.model.RichTextState
 import com.mohamedrejeb.richeditor.model.rememberRichTextState
 import com.mohamedrejeb.richeditor.ui.BasicRichTextEditor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -93,6 +96,10 @@ object PublishCenter {
     private var retryAction: (() -> Unit)? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    /** Run work that must survive leaving the editor / switching tabs
+     *  (save draft, unpublish, menu publish/delete, list reload). */
+    fun launch(block: suspend () -> Unit) { scope.launch { block() } }
+
     fun start(label: String, job: suspend () -> String) {
         state = State.Running(label)
         retryAction = { start(label, job) }
@@ -102,6 +109,10 @@ object PublishCenter {
                 state = State.Done(done)
                 delay(4000)
                 if (state is State.Done) state = State.Idle
+            } catch (e: CancellationException) {
+                // App-scoped scope should not cancel; if it ever does,
+                // show Chinese + retry, never the raw coroutine message.
+                state = State.Failed(HaloApi.friendlyError(e))
             } catch (e: Exception) {
                 state = State.Failed(HaloApi.friendlyError(e))
             }
@@ -368,7 +379,7 @@ fun EditorScreen(
             return
         }
         busy = "保存中…"
-        scope.launch {
+        PublishCenter.launch {
             try {
                 val savedName = HaloApi.savePost(
                     site.url, cookie, detail, titleSnapshot, slugSnapshot,
@@ -387,7 +398,7 @@ fun EditorScreen(
     fun unpublish() {
         val name = detail?.name ?: return
         busy = "处理中…"; error = null
-        scope.launch {
+        PublishCenter.launch {
             try {
                 HaloApi.unpublishPost(site.url, cookie, name)
                 onDone("已取消发布，文章回到草稿")
@@ -582,26 +593,47 @@ fun EditorScreen(
             ) { Text("发布", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
         }
 
-        // Apple segmented control: 富文本 | Markdown
-        Row(
+        // iOS segmented control (apple-design materials/liquid-glass):
+        // outer glass capsule, selected segment is a sliding rounded
+        // capsule thumb (white/dark fill + hairline + soft shadow),
+        // monochrome labels, accent reserved for Publish. The old
+        // primary-tinted block + square shadow read as a blue rectangle.
+        BoxWithConstraints(
             Modifier.padding(horizontal = 20.dp).fillMaxWidth()
-                .editorGlass(glassLevel, editorBackdrop, RoundedCornerShape(14.dp))
+                .editorGlass(glassLevel, editorBackdrop, RoundedCornerShape(20.dp))
                 .padding(3.dp)
         ) {
-            listOf(EditorMode.Rich to "富文本", EditorMode.Markdown to "Markdown").forEach { (m, label) ->
-                val selected = mode == m
-                Box(
-                    Modifier.weight(1f).height(34.dp)
-                        .then(if (selected) Modifier.shadow(2.dp, RoundedCornerShape(8.dp)) else Modifier)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent)
-                        .clickable { switchMode(m) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(label, fontSize = 14.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = MaterialTheme.colorScheme.onSurface)
-                }
+            val segW = maxWidth / 2
+            val thumbX by animateFloatAsState(
+                targetValue = if (mode == EditorMode.Rich) 0f else 1f,
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
+                label = "segmentThumb")
+            Box(
+                Modifier.offset(x = segW * thumbX).width(segW).height(34.dp)
+                    .shadow(3.dp, RoundedCornerShape(17.dp))
+                    .clip(RoundedCornerShape(17.dp))
+                    .background(if (dark) Color(0xFF636366).copy(alpha = 0.55f)
+                                else Color.White.copy(alpha = 0.92f))
+                    .border(0.5.dp,
+                        (if (dark) Color.White else Color.Black).copy(alpha = 0.08f),
+                        RoundedCornerShape(17.dp))
+            )
+            Row(Modifier.fillMaxWidth()) {
+                listOf(EditorMode.Rich to "富文本", EditorMode.Markdown to "Markdown")
+                    .forEach { (m, label) ->
+                        val selected = mode == m
+                        Box(
+                            Modifier.weight(1f).height(34.dp)
+                                .clip(RoundedCornerShape(17.dp))
+                                .clickable { switchMode(m) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(label, fontSize = 14.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold
+                                             else FontWeight.Normal,
+                                color = MaterialTheme.colorScheme.onSurface)
+                        }
+                    }
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -718,7 +750,7 @@ fun EditorScreen(
                                 categories = categories + created
                                 selectedCategories = selectedCategories + created.name
                                 newCategory = ""
-                            } catch (e: Exception) { error = e.message ?: "分类创建失败" }
+                            } catch (e: Exception) { error = HaloApi.friendlyError(e) }
                             creatingTaxon = null
                         }
                     }
@@ -747,7 +779,7 @@ fun EditorScreen(
                                 tags = tags + created
                                 selectedTags = selectedTags + created.name
                                 newTag = ""
-                            } catch (e: Exception) { error = e.message ?: "标签创建失败" }
+                            } catch (e: Exception) { error = HaloApi.friendlyError(e) }
                             creatingTaxon = null
                         }
                     }

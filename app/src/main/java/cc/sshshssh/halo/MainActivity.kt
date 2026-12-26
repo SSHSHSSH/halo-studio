@@ -46,6 +46,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogWindowProvider
+import android.os.Build
+import android.view.WindowManager
+import kotlinx.coroutines.CancellationException
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -53,6 +57,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -201,7 +206,7 @@ fun App(store: Store, activity: MainActivity) {
                 val detail = HaloApi.postDetail(site.url, cookie!!, item)
                 val local = store.drafts(site.url).firstOrNull { it.postName == item.name }
                 editing = detail to local
-            } catch (e: Exception) { notice = e.message }
+            } catch (e: Exception) { notice = HaloApi.friendlyError(e) }
         }
     }
 
@@ -708,7 +713,7 @@ fun LoginScreen(
                         store.currentSiteUrl = site.url
                         store.saveSession(site.url, c)
                         onSitesChanged(); onLoggedIn(c)
-                    } catch (e: Exception) { error = e.message ?: "登录失败" }
+                    } catch (e: Exception) { error = HaloApi.friendlyError(e) }
                     busy = false
                 }
             },
@@ -836,7 +841,7 @@ fun SitePickerSheet(
                                 try {
                                     val probed = HaloApi.probeSite(HaloApi.normalize(address))
                                     store.saveSite(probed); onSitesChanged(); onPick(probed)
-                                } catch (e: Exception) { error = e.message ?: "校验失败" }
+                                } catch (e: Exception) { error = HaloApi.friendlyError(e) }
                                 busy = false
                             }
                         },
@@ -868,7 +873,8 @@ fun HomeScreen(site: Site, cookie: String, refreshKey: Int, onWrite: () -> Unit,
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(site.url, refreshKey) {
         try { data = HaloApi.overview(site.url, cookie) }
-        catch (e: Exception) { error = e.message }
+        catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = HaloApi.friendlyError(e) }
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item { LargeTitle(site.name.ifBlank { "首页" }, site.url.removePrefix("https://")) }
@@ -964,17 +970,27 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     fun reload() {
-        scope.launch {
-            try { posts = HaloApi.posts(site.url, cookie, 1, 50).second }
+        // App-scoped: a list reload must not die (or surface a raw
+        // cancellation error) when the user switches tab / opens editor.
+        PublishCenter.launch {
+            try { posts = HaloApi.posts(site.url, cookie, 1, 50).second; error = null }
+            catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = HaloApi.friendlyError(e) }
         }
     }
-    fun menuAction(action: suspend () -> Unit) {
-        menuPost = null; menuBusy = true
-        scope.launch {
-            try { action(); reload() }
-            catch (e: Exception) { error = HaloApi.friendlyError(e) }
-            menuBusy = false
+    // Long-press publish/unpublish/delete go through PublishCenter so the
+    // tap reacts immediately with the floating progress pill, the work
+    // survives leaving the list, and failure offers retry in Chinese.
+    // (Before: rememberCoroutineScope + an unused menuBusy flag meant
+    // tapping 发布 looked like nothing happened.)
+    fun menuAction(label: String, doneLabel: String, action: suspend () -> Unit) {
+        menuPost = null; menuBusy = true; error = null
+        PublishCenter.start(label) {
+            try {
+                action()
+                posts = HaloApi.posts(site.url, cookie, 1, 50).second
+                doneLabel
+            } finally { menuBusy = false }
         }
     }
     // Only unpublished new-post drafts get a list entry. Local copies of
@@ -989,7 +1005,8 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
             posts = fetched
             store.migrateTitleMatchedDrafts(site.url, fetched.map { it.name to it.title })
             drafts = unpublishedDrafts()
-        } catch (e: Exception) { error = e.message }
+        } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = HaloApi.friendlyError(e) }
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item {
@@ -1061,8 +1078,8 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
             glassLevel = glassLevel, backdrop = backdrop,
             onDismiss = { menuPost = null },
             onPreview = {
-                menuPost = null
-                scope.launch {
+                menuPost = null; error = null
+                PublishCenter.launch {
                     try {
                         val detail = HaloApi.postDetail(site.url, cookie, post)
                         previewPost = post to detail
@@ -1071,8 +1088,10 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
             },
             onEdit = { menuPost = null; onOpenPost(post) },
             onTogglePublish = {
-                if (published) menuAction { HaloApi.unpublishPost(site.url, cookie, post.name) }
-                else menuAction { HaloApi.publishPost(site.url, cookie, post.name) }
+                if (published) menuAction("正在取消发布「${post.title}」…", "已取消发布，文章回到草稿") {
+                    HaloApi.unpublishPost(site.url, cookie, post.name) }
+                else menuAction("正在发布「${post.title}」…", "文章已发布") {
+                    HaloApi.publishPost(site.url, cookie, post.name) }
             },
             onHistory = { menuPost = null; onOpenPost(post) },
             onDelete = { confirmDelete = post; menuPost = null }
@@ -1109,7 +1128,8 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = null
-                    menuAction { HaloApi.deletePost(site.url, cookie, post.name) }
+                    menuAction("正在删除「${post.title}」…", "文章已删除") {
+                        HaloApi.deletePost(site.url, cookie, post.name) }
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
@@ -1289,8 +1309,22 @@ fun PostContextMenu(post: PostItem, published: Boolean, glassLevel: Int,
         animationSpec = tween(220, easing = EaseOutCubic), label = "ctxAlpha")
     Dialog(onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // Real glass: blur the window behind the dialog (Android 12+)
+        // so the menu groups below are translucent frosted material
+        // over the blurred list, iOS context-menu style. Older Android
+        // falls back to the dim + translucent fill.
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        DisposableEffect(dialogWindow) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                dialogWindow?.attributes = dialogWindow.attributes?.apply {
+                    blurBehindRadius = if (glassLevel == 2) 64 else 42
+                }
+            }
+            onDispose { }
+        }
         Box(Modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = if (dark) 0.45f else 0.28f))
+            .background(Color.Black.copy(alpha = if (dark) 0.38f else 0.20f))
             .clickable(onClick = onDismiss)
             .padding(horizontal = 28.dp),
             contentAlignment = Alignment.Center) {
@@ -1333,9 +1367,12 @@ fun PostContextMenu(post: PostItem, published: Boolean, glassLevel: Int,
                 // Dialog = separate window; backdrop sampling is unsafe here.
                 // Regular frosted material per apple-design (text-heavy surface).
                 menuModifier = menuModifier.shadow(24.dp, menuShape).clip(menuShape)
-                    .background(if (dark) Color(0xFF2C2C2E).copy(alpha = 0.96f)
-                                else Color.White.copy(alpha = 0.96f))
-                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), menuShape)
+                    .background(Brush.verticalGradient(listOf(
+                        (if (dark) Color(0xFF3A3A3C) else Color.White)
+                            .copy(alpha = if (glassLevel == 0) 0.98f else 0.72f),
+                        (if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7))
+                            .copy(alpha = if (glassLevel == 0) 0.98f else 0.66f))))
+                    .border(0.5.dp, Color.White.copy(alpha = if (dark) 0.18f else 0.55f), menuShape)
                 Column(menuModifier) {
                     @Composable
                     fun Row2(label: String, icon: ImageVector, danger: Boolean = false,
@@ -1369,9 +1406,12 @@ fun PostContextMenu(post: PostItem, published: Boolean, glassLevel: Int,
                 val delShape = RoundedCornerShape(18.dp)
                 var delModifier = Modifier.fillMaxWidth()
                 delModifier = delModifier.shadow(24.dp, delShape).clip(delShape)
-                    .background(if (dark) Color(0xFF2C2C2E).copy(alpha = 0.96f)
-                                else Color.White.copy(alpha = 0.96f))
-                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), delShape)
+                    .background(Brush.verticalGradient(listOf(
+                        (if (dark) Color(0xFF3A3A3C) else Color.White)
+                            .copy(alpha = if (glassLevel == 0) 0.98f else 0.72f),
+                        (if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7))
+                            .copy(alpha = if (glassLevel == 0) 0.98f else 0.66f))))
+                    .border(0.5.dp, Color.White.copy(alpha = if (dark) 0.18f else 0.55f), delShape)
                 Row(delModifier.heightIn(min = 52.dp).clickable(onClick = onDelete)
                     .padding(horizontal = 18.dp),
                     verticalAlignment = Alignment.CenterVertically) {
