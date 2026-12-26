@@ -13,8 +13,8 @@ android {
         applicationId = "cc.sshshssh.halo"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.2.3"
+        versionCode = 12
+        versionName = "0.2.4"
     }
     buildTypes {
         release {
@@ -43,6 +43,7 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.compose.material:material-icons-extended:1.7.8")
