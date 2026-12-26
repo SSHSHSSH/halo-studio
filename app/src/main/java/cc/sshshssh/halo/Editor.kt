@@ -1,7 +1,9 @@
 package cc.sshshssh.halo
 
 import android.net.Uri
+import androidx.activity.BackEventCompat
 import android.provider.OpenableColumns
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -14,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -25,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -88,7 +92,7 @@ object PublishCenter {
                 delay(4000)
                 if (state is State.Done) state = State.Idle
             } catch (e: Exception) {
-                state = State.Failed(e.message ?: "发布失败，草稿已保留")
+                state = State.Failed(HaloApi.friendlyError(e))
             }
         }
     }
@@ -164,11 +168,21 @@ fun EditorScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var savedLabel by remember { mutableStateOf(if (localDraft != null) "本地草稿" else "") }
     var showSettings by remember { mutableStateOf(false) }
+    var postSettings by remember {
+        mutableStateOf(PostSettings.fromPostJson(detail?.postJson))
+    }
     var newCategory by remember { mutableStateOf("") }
     var newTag by remember { mutableStateOf("") }
     var creatingTaxon by remember { mutableStateOf<String?>(null) }
     var showLinkDialog by remember { mutableStateOf(false) }
     var linkUrl by remember { mutableStateOf("") }
+    var showHistory by remember { mutableStateOf(false) }
+    var historyVersions by remember { mutableStateOf<List<PostVersion>>(emptyList()) }
+    var previewVersion by remember { mutableStateOf<PostVersion?>(null) }
+    var pendingDeleteVersion by remember { mutableStateOf<PostVersion?>(null) }
+    var backProgress by remember { mutableFloatStateOf(0f) }
+    var backEdgeSign by remember { mutableFloatStateOf(1f) }
+
     fun currentMarkdown(): String =
         if (mode == EditorMode.Markdown) mdValue.text else richState.toMarkdown()
 
@@ -180,6 +194,59 @@ fun EditorScreen(
             richState.setMarkdown(mdValue.text)
         }
         mode = target
+    }
+
+    // ---- History versions ----
+    // Snapshots are throttled during typing (at most one per 60s) and forced
+    // at meaningful moments: opening, manual save, before publish, leaving
+    // the editor, and before restoring an older version. The store dedupes
+    // identical content and keeps the newest 20 per article.
+    val historyKey = remember { versionKey(detail?.name ?: localDraft?.postName, draftId) }
+    var lastSnapshotAt by remember { mutableLongStateOf(0L) }
+
+    fun snapshot(source: String, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSnapshotAt < 60_000) return
+        val md = currentMarkdown()
+        if (title.isBlank() && md.isBlank()) return
+        val stored = store.addVersion(
+            PostVersion(
+                id = UUID.randomUUID().toString(), siteUrl = site.url,
+                postName = detail?.name ?: localDraft?.postName, key = historyKey,
+                title = title, slug = slug, markdown = md,
+                mode = if (mode == EditorMode.Rich) "rich" else "markdown",
+                categories = selectedCategories.toList(), tags = selectedTags.toList(),
+                updatedAt = now, source = source
+            )
+        )
+        if (stored || force) lastSnapshotAt = now
+    }
+
+    fun refreshHistory() { historyVersions = store.versions(site.url, historyKey) }
+
+    fun restoreVersion(v: PostVersion) {
+        // Current content is snapshotted first, so restoring is reversible.
+        snapshot("恢复前", force = true)
+        title = v.title
+        slug = v.slug
+        selectedCategories = v.categories.toSet()
+        selectedTags = v.tags.toSet()
+        mdValue = TextFieldValue(v.markdown)
+        richState.setMarkdown(v.markdown)
+        mode = if (v.mode == "rich") EditorMode.Rich else EditorMode.Markdown
+        savedLabel = "已恢复历史版本"
+        previewVersion = null
+        showHistory = false
+    }
+
+    fun closeEditor() {
+        snapshot("退出编辑", force = true)
+        onClose()
+    }
+
+    // Snapshot the content as opened, so the pre-edit state is recoverable.
+    LaunchedEffect(richReady) {
+        if (richReady) snapshot("打开编辑", force = true)
     }
 
     // Local autosave: debounce edits, persist per site; restored from draft box.
@@ -200,6 +267,7 @@ fun EditorScreen(
                     updatedAt = System.currentTimeMillis()
                 )
             )
+            snapshot("自动保存")
             savedLabel = "已自动保存 " +
                 SimpleDateFormat("HH:mm", Locale.CHINA).format(Date())
         }
@@ -215,6 +283,7 @@ fun EditorScreen(
     fun save(publish: Boolean) {
         if (title.isBlank()) { error = "先写个标题吧"; return }
         error = null
+        snapshot(if (publish) "发布前" else "手动保存", force = true)
         // Snapshot everything now: the editor may be minimized/closed while
         // the background job runs.
         val md = currentMarkdown()
@@ -228,6 +297,7 @@ fun EditorScreen(
         val slugSnapshot = effectiveSlug()
         val catsSnapshot = selectedCategories.toList()
         val tagsSnapshot = selectedTags.toList()
+        val settingsSnapshot = postSettings
         if (publish) {
             // Minimizable publish: hand off to the app-scoped job and return
             // to the list immediately; progress shows in the floating pill.
@@ -237,9 +307,10 @@ fun EditorScreen(
             PublishCenter.start("正在发布「$titleSnapshot」…") {
                 val name = savedName ?: HaloApi.savePost(
                     site.url, cookie, detail, titleSnapshot, slugSnapshot,
-                    catsSnapshot, tagsSnapshot, raw, content, rawType
+                    catsSnapshot, tagsSnapshot, raw, content, rawType, settingsSnapshot
                 ).also { savedName = it }
                 HaloApi.publishPost(site.url, cookie, name)
+                store.rekeyVersions(site.url, historyKey, name)
                 store.deleteDraft(draftId)
                 "文章已发布"
             }
@@ -251,12 +322,13 @@ fun EditorScreen(
             try {
                 val savedName = HaloApi.savePost(
                     site.url, cookie, detail, titleSnapshot, slugSnapshot,
-                    catsSnapshot, tagsSnapshot, raw, content, rawType
+                    catsSnapshot, tagsSnapshot, raw, content, rawType, settingsSnapshot
                 )
+                store.rekeyVersions(site.url, historyKey, savedName)
                 store.deleteDraft(draftId)
                 onDone("草稿已保存到博客")
             } catch (e: Exception) {
-                error = e.message ?: "保存失败"
+                error = HaloApi.friendlyError(e)
             }
             busy = null
         }
@@ -269,7 +341,7 @@ fun EditorScreen(
             try {
                 HaloApi.unpublishPost(site.url, cookie, name)
                 onDone("已取消发布，文章回到草稿")
-            } catch (e: Exception) { error = e.message ?: "操作失败" }
+            } catch (e: Exception) { error = HaloApi.friendlyError(e) }
             busy = null
         }
     }
@@ -300,14 +372,57 @@ fun EditorScreen(
                     richState.insertHtmlAfterSelection("<p><img src=\"$url\" alt=\"\" /></p>")
                 }
             } catch (e: Exception) {
-                error = e.message ?: "图片上传失败"
+                error = HaloApi.friendlyError(e)
             }
             busy = null
         }
     }
 
+    // Predictive back inside the editor: the gesture previews the editor
+    // shrinking/sliding away (cancellable, apple-design motion), releasing
+    // returns to the post list on the current tab instead of exiting the
+    // app. If a sheet/dialog is open, back closes only that layer. The
+    // tab-level handler in MainActivity is disabled while editing, so the
+    // two never conflict; sheets composed later also win if they handle
+    // back themselves.
+    PredictiveBackHandler(enabled = true) { flow ->
+        try {
+            flow.collect { event ->
+                if (!showSettings && !showHistory && !showLinkDialog) {
+                    backProgress = event.progress
+                    backEdgeSign =
+                        if (event.swipeEdge == BackEventCompat.EDGE_RIGHT) -1f else 1f
+                }
+            }
+            when {
+                pendingDeleteVersion != null -> pendingDeleteVersion = null
+                showLinkDialog -> showLinkDialog = false
+                showHistory -> { previewVersion = null; showHistory = false }
+                showSettings -> showSettings = false
+                else -> closeEditor()
+            }
+        } catch (e: Exception) {
+            // gesture cancelled: preview springs back via progress reset
+        } finally {
+            backProgress = 0f
+        }
+    }
+
+    // No opaque background on the outer box: the editor is overlaid on the
+    // list, so during the predictive-back swipe the list shows around the
+    // shrinking editor card (real follow-the-finger depth, iOS style).
+    Box(Modifier.fillMaxSize()) {
     Column(
-        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+        Modifier.fillMaxSize()
+            .graphicsLayer {
+                val p = backProgress
+                scaleX = 1f - 0.08f * p; scaleY = 1f - 0.08f * p
+                alpha = 1f - 0.08f * p
+                translationX = size.width * 0.42f * p * backEdgeSign
+                shadowElevation = 24f * p
+            }
+            .clip(RoundedCornerShape((28f * backProgress).dp))
+            .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding().imePadding()
     ) {
         // Top bar: back + autosave status | settings + prominent publish.
@@ -315,7 +430,7 @@ fun EditorScreen(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
+            IconButton(onClick = { closeEditor() }, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Filled.ArrowBackIosNew, "返回", Modifier.size(20.dp))
             }
             Text(
@@ -328,6 +443,11 @@ fun EditorScreen(
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
+            IconButton(
+                onClick = { refreshHistory(); previewVersion = null; showHistory = true },
+                modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Outlined.History, "历史版本", Modifier.size(22.dp))
+            }
             IconButton(onClick = { showSettings = true }, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.Tune, "文章设置", Modifier.size(22.dp))
             }
@@ -404,13 +524,13 @@ fun EditorScreen(
                 BasicTextField(
                     value = mdValue, onValueChange = { mdValue = it },
                     textStyle = TextStyle(fontSize = 16.sp, lineHeight = 26.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = FontFamily.Default,
                         color = MaterialTheme.colorScheme.onBackground),
                     cursorBrush = SolidColor(accent),
                     decorationBox = { inner ->
                         Box {
                             if (mdValue.text.isEmpty()) Text("用 Markdown 写正文…",
-                                fontSize = 16.sp, fontFamily = FontFamily.Monospace,
+                                fontSize = 16.sp, fontFamily = FontFamily.Default,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
                             inner()
                         }
@@ -429,6 +549,7 @@ fun EditorScreen(
             onImage = { imagePicker.launch("image/*") },
             onLink = { linkUrl = ""; showLinkDialog = true }
         )
+    }
     }
 
     if (showLinkDialog) {
@@ -473,6 +594,29 @@ fun EditorScreen(
             ) {
                 Text("文章设置", fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(18.dp))
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .clickable {
+                            showSettings = false
+                            refreshHistory(); previewVersion = null; showHistory = true
+                        }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Outlined.History, null,
+                        tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("历史版本", fontSize = 17.sp)
+                        Text("自动保存的本地快照，可预览和恢复", fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Icon(Icons.Filled.ChevronRight, null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.height(20.dp))
                 Text("链接别名（slug）", fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
@@ -539,6 +683,7 @@ fun EditorScreen(
                         }
                     }
                 )
+
                 Spacer(Modifier.height(28.dp))
                 Button(
                     onClick = { showSettings = false; save(publish = true) },
@@ -551,19 +696,172 @@ fun EditorScreen(
                     enabled = busy == null, shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth().height(54.dp)
                 ) { Text("存为草稿", fontSize = 17.sp) }
-                if (detail?.phase == "PUBLISHED") {
-                    Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+
+    if (showHistory) {
+        ModalBottomSheet(
+            onDismissRequest = { previewVersion = null; showHistory = false },
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        ) {
+            Column(
+                Modifier.imePadding().padding(horizontal = 20.dp).padding(bottom = 36.dp)
+            ) {
+                val preview = previewVersion
+                if (preview == null) {
+                    Text("历史版本", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("编辑时自动保存的本地快照，每篇保留最近 20 份。点开可预览和恢复。",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(16.dp))
+                    if (historyVersions.isEmpty()) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(vertical = 36.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Outlined.History, null, Modifier.size(44.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(12.dp))
+                            Text("暂无历史版本", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(6.dp))
+                            Text("写一会儿或保存一次，这里就会出现可恢复的快照。",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        Column(
+                            Modifier.heightIn(max = 520.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            historyVersions.forEach { v ->
+                                Column(
+                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .clickable { previewVersion = v }
+                                        .padding(14.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
+                                                .format(Date(v.updatedAt)),
+                                            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.weight(1f))
+                                        if (v.source.isNotBlank()) {
+                                            Text(v.source, fontSize = 12.sp,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.primary
+                                                        .copy(alpha = 0.12f))
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp))
+                                        }
+                                        IconButton(
+                                            onClick = { pendingDeleteVersion = v },
+                                            modifier = Modifier.size(44.dp)) {
+                                            Icon(Icons.Outlined.DeleteOutline, "删除此版本",
+                                                Modifier.size(20.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                    Text(v.title.ifBlank { "无标题" }, fontSize = 17.sp,
+                                        fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    val summary = v.markdown
+                                        .replace(Regex("[#>*`\\[\\]()!]"), " ")
+                                        .replace(Regex("\\s+"), " ").trim()
+                                    if (summary.isNotBlank()) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(summary, fontSize = 14.sp, lineHeight = 20.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        Modifier.heightIn(min = 44.dp).clickable { previewVersion = null },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.ChevronLeft, "返回历史列表",
+                            tint = MaterialTheme.colorScheme.primary)
+                        Text("历史版本", fontSize = 17.sp,
+                            color = MaterialTheme.colorScheme.primary)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
+                            .format(Date(preview.updatedAt)) +
+                            if (preview.source.isNotBlank()) " · " + preview.source else "",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(6.dp))
+                    Text(preview.title.ifBlank { "无标题" }, fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+                    Box(
+                        Modifier.fillMaxWidth().heightIn(max = 380.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .verticalScroll(rememberScrollState())
+                            .padding(16.dp)
+                    ) {
+                        SelectionContainer {
+                            Text(preview.markdown.ifBlank { "（正文为空）" },
+                                fontSize = 15.sp, lineHeight = 23.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = { restoreVersion(preview) },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth().height(54.dp)
+                    ) {
+                        Text("恢复此版本", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text("恢复前会把当前内容先存一份历史版本，可以再恢复回来。",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     TextButton(
-                        onClick = { showSettings = false; unpublish() },
+                        onClick = { pendingDeleteVersion = preview },
                         modifier = Modifier.fillMaxWidth().height(50.dp)
                     ) {
-                        Text("取消发布", fontSize = 17.sp,
+                        Text("删除此版本", fontSize = 17.sp,
                             color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
         }
     }
+
+    if (pendingDeleteVersion != null) {
+        val target = pendingDeleteVersion!!
+        AlertDialog(
+            onDismissRequest = { pendingDeleteVersion = null },
+            title = { Text("删除这个历史版本？") },
+            text = {
+                Text(SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
+                    .format(Date(target.updatedAt)) + " 的快照将被删除，无法恢复。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.deleteVersion(target.id)
+                    if (previewVersion?.id == target.id) previewVersion = null
+                    pendingDeleteVersion = null
+                    refreshHistory()
+                }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteVersion = null }) { Text("取消") }
+            },
+            shape = RoundedCornerShape(24.dp)
+        )
+    }
+
 }
 
 private fun Set<String>.toggle(item: String): Set<String> =
