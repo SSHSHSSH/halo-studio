@@ -5,12 +5,16 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.io.OutputStreamWriter
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
-import java.net.HttpURLConnection
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
 import java.net.URL
 import java.net.URLEncoder
 import android.util.Base64
@@ -72,36 +76,44 @@ object HaloApi {
         return s
     }
 
-    private fun conn(url: String, cookie: String? = null, readTimeoutMs: Int = 20000): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15000; readTimeout = readTimeoutMs
-            instanceFollowRedirects = false
-            setRequestProperty("User-Agent", UA)
-            setRequestProperty("Accept", "application/json, text/html")
-            // Never reuse a pooled keep-alive socket: the Cloudflare tunnel
-            // closes idle connections, and HttpURLConnection happily reuses
-            // the dead socket for the next write, surfacing as
-            // "Software caused connection abort" on publish. A fresh
-            // connection per request costs ~one RTT and is reliable.
-            setRequestProperty("Connection", "close")
-            setRequestProperty("Accept-Encoding", "identity")
-            if (cookie != null) setRequestProperty("Cookie", cookie)
-        }
+    // OkHttp transport: HttpURLConnection write requests were aborted
+    // on-device behind proxy/VPN + Cloudflare Tunnel (GETs fine, PUT/POST
+    // "Software caused connection abort", nothing reached Halo logs).
+    // OkHttp handles proxy CONNECT, connection pooling/retry and fixed
+    // Content-Length bodies correctly. HTTP/1.1 only: avoids HTTP/2
+    // stream resets through some proxies/tunnels for write requests.
+    private val client = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
 
-    private fun read(c: HttpURLConnection): String =
-        (if (c.responseCode in 200..299) c.inputStream else c.errorStream)
-            ?.bufferedReader()?.readText() ?: ""
+    private data class Resp(val code: Int, val body: String, val headers: okhttp3.Headers)
+
+    private fun exec(req: Request): Resp = client.newCall(req).execute().use { r ->
+        Resp(r.code, r.body?.string() ?: "", r.headers)
+    }
+
+    private fun reqBuilder(url: String, cookie: String? = null, accept: String = "application/json"): Request.Builder =
+        Request.Builder().url(url)
+            .header("User-Agent", UA)
+            .header("Accept", accept)
+            .apply { if (cookie != null) header("Cookie", cookie) }
 
     /** Fetch site title + favicon URL from homepage; validates it looks like a Halo site. */
     suspend fun probeSite(base: String): Site = withContext(Dispatchers.IO) {
-        val c = conn(base)
-        if (c.responseCode !in 200..399) throw ApiException("无法访问该地址（${c.responseCode}）")
-        val html = read(c)
+        val c = exec(reqBuilder(base, accept = "text/html").build())
+        if (c.code !in 200..399) throw ApiException("无法访问该地址（${c.code}）")
+        val html = c.body
         val title = Regex("<title>([^<]*)</title>").find(html)?.groupValues?.get(1)?.trim()
             ?: throw ApiException("该地址不像一个博客站点")
         // Confirm Halo by its public content API shape.
-        val check = conn("$base/apis/api.content.halo.run/v1alpha1/posts?page=1&size=1")
-        if (check.responseCode != 200) throw ApiException("未检测到 Halo 接口，请确认是 Halo 博客地址")
+        val check = exec(reqBuilder("$base/apis/api.content.halo.run/v1alpha1/posts?page=1&size=1").build())
+        if (check.code != 200) throw ApiException("未检测到 Halo 接口，请确认是 Halo 博客地址")
         Site(base, title, "")
     }
 
@@ -129,49 +141,47 @@ object HaloApi {
      *  RSA-encrypted credentials. Returns session cookie header value.
      *  Password is used once, never stored. */
     suspend fun login(base: String, username: String, password: String): String = withContext(Dispatchers.IO) {
-        val get = conn("$base/login")
-        val html = read(get)
-        if (get.responseCode != 200) throw ApiException("登录页打不开（${get.responseCode}）")
+        val get = exec(reqBuilder("$base/login", accept = "text/html").build())
+        val html = get.body
+        if (get.code != 200) throw ApiException("登录页打不开（${get.code}）")
         val csrf = Regex("name=\"_csrf\"[^>]*value=\"([^\"]*)\"").find(html)?.groupValues?.get(1)
             ?: throw ApiException("登录页缺少校验信息")
         val cookies = mutableMapOf<String, String>()
-        fun collect(c: HttpURLConnection) {
-            c.headerFields["Set-Cookie"]?.forEach { h ->
+        fun collect(c: Resp) {
+            c.headers.values("Set-Cookie").forEach { h ->
                 val pair = h.substringBefore(';')
                 val i = pair.indexOf('=')
                 if (i > 0) cookies[pair.substring(0, i).trim()] = pair.substring(i + 1).trim()
             }
         }
         collect(get)
-        val post = conn("$base/login", cookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
-        post.requestMethod = "POST"
-        post.doOutput = true
-        post.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
         val body = listOf(
             "username" to username, "password" to encryptPassword(html, password),
             "_csrf" to csrf, "remember-me" to "true"
         ).joinToString("&") { "${it.first}=${URLEncoder.encode(it.second, "UTF-8")}" }
-        OutputStreamWriter(post.outputStream).use { it.write(body) }
-        val respBody = read(post)
+        val post = exec(reqBuilder("$base/login",
+            cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }, accept = "text/html")
+            .post(body.toRequestBody("application/x-www-form-urlencoded".toMediaType())).build())
+        val respBody = post.body
         collect(post)
-        val location = post.getHeaderField("Location") ?: ""
+        val location = post.headers["Location"] ?: ""
         when {
             location.contains("error=invalid-credential") -> throw ApiException("用户名或密码不正确")
             location.contains("error") -> throw ApiException("登录失败，请稍后重试")
-            post.responseCode == 401 -> throw ApiException(
+            post.code == 401 -> throw ApiException(
                 try { JSONObject(respBody).optString("detail").ifBlank { "用户名或密码不正确" } }
                 catch (e: Exception) { "用户名或密码不正确" })
-            post.responseCode in 300..399 -> cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
-            else -> throw ApiException("登录失败（${post.responseCode}）")
+            post.code in 300..399 -> cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            else -> throw ApiException("登录失败（${post.code}）")
         }
     }
 
     private fun getJson(url: String, cookie: String?): JSONObject {
-        val c = conn(url, cookie)
-        val text = read(c)
-        if (c.responseCode == 302 || c.responseCode == 401 || c.responseCode == 403)
+        val c = exec(reqBuilder(url, cookie).build())
+        val text = c.body
+        if (c.code == 302 || c.code == 401 || c.code == 403)
             throw ApiException("登录已过期，请重新登录")
-        if (c.responseCode != 200) throw ApiException("请求失败（${c.responseCode}）")
+        if (c.code != 200) throw ApiException("请求失败（${c.code}）")
         return JSONObject(text)
     }
 
@@ -259,42 +269,33 @@ object HaloApi {
     }
 
     private fun requestJsonOnce(method: String, url: String, cookie: String, body: JSONObject?): JSONObject {
-        // Writes (save/publish) get a generous timeout: a slow server or a
-        // large post must not surface as a spurious publish timeout.
-        val c = conn(url, cookie, readTimeoutMs = 60000)
-        c.requestMethod = method
-        xsrf(cookie)?.let { c.setRequestProperty("X-XSRF-TOKEN", it) }
-        if (body != null) {
-            val bytes = body.toString().toByteArray(Charsets.UTF_8)
-            c.doOutput = true
-            c.setFixedLengthStreamingMode(bytes.size)
-            c.setRequestProperty("Content-Type", "application/json")
-            c.outputStream.use { it.write(bytes) }
-        } else if (method == "PUT" || method == "POST") {
-            // Publish/unpublish carry no body; send an explicit
-            // Content-Length: 0 so proxies/tunnels don't hang or abort.
-            c.doOutput = true
-            c.setFixedLengthStreamingMode(0)
-            c.outputStream.use { }
+        val builder = reqBuilder(url, cookie)
+        xsrf(cookie)?.let { builder.header("X-XSRF-TOKEN", it) }
+        val jsonType = "application/json".toMediaType()
+        when {
+            body != null -> builder.method(method, body.toString().toRequestBody(jsonType))
+            method == "PUT" || method == "POST" ->
+                builder.method(method, ByteArray(0).toRequestBody(jsonType))
+            else -> builder.method(method, null)
         }
-        val text = read(c)
-        if (c.responseCode == 302 || c.responseCode == 401 || c.responseCode == 403)
+        val c = exec(builder.build())
+        val text = c.body
+        if (c.code == 302 || c.code == 401 || c.code == 403)
             throw ApiException("登录已过期，请重新登录")
-        if (c.responseCode !in 200..299) {
+        if (c.code !in 200..299) {
             val detail = try {
                 val o = JSONObject(text)
                 o.optString("detail").ifBlank { o.optString("title") }
             } catch (e: Exception) { "" }
-            throw ApiException(detail.ifBlank { "请求失败（${c.responseCode}）" })
+            throw ApiException(if (detail.isBlank()) "请求失败（${c.code}），草稿已保留" else "服务器拒绝了这次操作：$detail（草稿已保留）")
         }
         return if (text.isBlank()) JSONObject() else JSONObject(text)
     }
 
     private fun getJsonArray(url: String, cookie: String): JSONArray {
-        val c = conn(url, cookie)
-        val text = read(c)
-        if (c.responseCode != 200) throw ApiException("请求失败（${c.responseCode}）")
-        return JSONArray(text)
+        val c = exec(reqBuilder(url, cookie).build())
+        if (c.code != 200) throw ApiException("请求失败（${c.code}）")
+        return JSONArray(c.body)
     }
 
     suspend fun categories(base: String, cookie: String): List<Taxon> = withContext(Dispatchers.IO) {
@@ -359,7 +360,7 @@ object HaloApi {
                 .put("spec", JSONObject()
                     .put("displayName", displayName.trim())
                     .put("slug", slugify(displayName, "tag-"))
-                    .put("color", "").put("cover", ""))
+                    .put("color", "#007AFF").put("cover", ""))
             val resp = requestJson("POST", "$base/apis/content.halo.run/v1alpha1/tags", cookie, body)
             val name = resp.optJSONObject("metadata")?.optString("name") ?: ""
             if (name.isBlank()) throw ApiException("标签创建成功但未返回标识")
@@ -404,6 +405,8 @@ object HaloApi {
         if (!spec.has("pinned")) spec.put("pinned", false)
         if (!spec.has("allowComment")) spec.put("allowComment", true)
         if (!spec.has("visible")) spec.put("visible", "PUBLIC")
+        // Schema-required (Halo 2.28): omitting publish on create -> 400 Schema Violation.
+        if (!spec.has("publish")) spec.put("publish", false)
         if (!spec.has("priority")) spec.put("priority", 0)
         if (!spec.has("excerpt")) spec.put("excerpt",
             JSONObject().put("autoGenerate", true).put("raw", ""))
@@ -465,23 +468,21 @@ object HaloApi {
         base: String, cookie: String, fileName: String, mime: String, bytes: ByteArray
     ): String = withContext(Dispatchers.IO) {
         val boundary = "----HaloAdmin" + System.currentTimeMillis()
-        val c = conn("$base/apis/api.console.halo.run/v1alpha1/attachments/-/upload", cookie,
-            readTimeoutMs = 120000)
-        c.requestMethod = "POST"
-        c.doOutput = true
-        xsrf(cookie)?.let { c.setRequestProperty("X-XSRF-TOKEN", it) }
-        c.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        c.outputStream.use { out ->
-            out.write(("--$boundary\r\n" +
+        val payload = java.io.ByteArrayOutputStream().apply {
+            write(("--$boundary\r\n" +
                 "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
                 "Content-Type: $mime\r\n\r\n").toByteArray(Charsets.UTF_8))
-            out.write(bytes)
-            out.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
-        }
-        val text = read(c)
-        if (c.responseCode == 302 || c.responseCode == 401 || c.responseCode == 403)
+            write(bytes)
+            write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+        }.toByteArray()
+        val builder = reqBuilder("$base/apis/api.console.halo.run/v1alpha1/attachments/-/upload", cookie)
+        xsrf(cookie)?.let { builder.header("X-XSRF-TOKEN", it) }
+        val c = exec(builder.post(payload.toRequestBody(
+            "multipart/form-data; boundary=$boundary".toMediaType())).build())
+        val text = c.body
+        if (c.code == 302 || c.code == 401 || c.code == 403)
             throw ApiException("登录已过期，请重新登录")
-        if (c.responseCode !in 200..299) throw ApiException("图片上传失败（${c.responseCode}）")
+        if (c.code !in 200..299) throw ApiException("图片上传失败（${c.code}）")
         val o = JSONObject(text)
         val permalink = o.optJSONObject("status")?.optString("permalink") ?: ""
         if (permalink.isBlank()) throw ApiException("图片上传成功但未返回地址")
