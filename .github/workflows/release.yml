@@ -25,38 +25,45 @@ jobs:
       - name: Build release APK
         run: gradle --no-daemon assembleRelease
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk HaloAdmin-v0.2.2.apk
+        run: cp app/build/outputs/apk/release/app-release.apk HaloStudio-v0.2.3.apk
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.2
-          name: Halo Studio v0.2.2
+          tag_name: v0.2.3
+          name: Halo Studio v0.2.3
           body: |
             ## ✨ 本版亮点
 
-            - 文章历史版本：本地快照可预览、恢复，误删改错都能找回来
-            - 编辑器预测式返回：侧滑预览缩放，松手回列表不退桌面
-            - 添加博客真空状态：无站点时明确引导添加，不再像假站点
+            - 文章预览：编辑器内一键看渲染效果，边写边看
+            - 长按文章出互动菜单：预览、编辑、发布/取消发布、历史版本、删除
+            - App 正式更名 Halo Studio
 
             ## 🆕 新增
 
-            - 文章历史版本（编辑器时钟图标，每篇保留最近 20 份）
-            - 底部 Tab 切换动画：选中胶囊滑动、页面淡入过渡
+            - 编辑器预览（顶栏眼睛图标）
+            - 文章长按互动菜单，含取消发布
+            - 文章设置补全：封面、摘要、置顶、允许评论、可见性等
+            - 文章历史版本：本地快照可预览、恢复，每篇保留最近 20 份
+            - 添加博客空状态与底部 Tab 切换动画
 
             ## 💡 改进
 
-            - 文章列表不再堆重复本地草稿，旧草稿自动迁入对应文章历史
-            - 历史版本恢复前先存当前内容，可逆不怕误恢复
+            - 侧滑返回跟手动画，页面随手指位移预览
+            - 错误提示中文化，失败原因一目了然
+
+            ## 🐛 修复
+
+            - 修复发布时连接中断导致发不出去的问题，弱网自动重试
 
             ## 📥 下载与安装
 
-            - 下载下方 `HaloAdmin-v0.2.2.apk`，覆盖安装即可，已保存的站点与登录不会丢失。
+            - 下载下方 `HaloStudio-v0.2.3.apk`，覆盖安装即可，已保存的站点与登录不会丢失。
             - 首次使用：打开 App → 添加博客 → 输入你的 Halo 站点地址 → 用管理员账号登录。
             - 系统要求：Android 8.0 及以上；服务端 Halo 2.x 及以上（社区版可用）。
 
             > Halo Studio 是非官方第三方客户端，与 Halo 官方无关；使用你自己的管理员账号通过官方接口连接你的博客。
 
-            **完整变更记录**：https://github.com/SSHSHSSH/halo-studio/compare/v0.2.1...v0.2.2
+            **完整变更记录**：https://github.com/SSHSHSSH/halo-studio/compare/v0.2.1...v0.2.3
 
             感谢每一位反馈问题的用户 ❤️
-          files: HaloAdmin-v0.2.2.apk
+          files: HaloStudio-v0.2.3.apk
