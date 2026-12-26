@@ -14,12 +14,27 @@ import javax.crypto.spec.GCMParameterSpec
 
 data class Site(val url: String, val name: String, val username: String)
 
-/** Local autosaved draft (per site). postName set when editing an existing post. */
+/** Local autosaved draft (per site). postName set when editing an existing post.
+ *  Only unpublished new-post drafts (postName == null) surface in the post
+ *  list; drafts of existing posts become history versions (see below). */
 data class LocalDraft(
     val id: String, val siteUrl: String, val postName: String?,
     val title: String, val slug: String, val markdown: String, val mode: String,
     val categories: List<String>, val tags: List<String>, val updatedAt: Long
 )
+
+/** One history snapshot of an article's local content. [key] identifies the
+ *  article: "post:<metadata.name>" for a post that exists on the server,
+ *  "draft:<localDraftId>" for a not-yet-published new post. */
+data class PostVersion(
+    val id: String, val siteUrl: String, val postName: String?, val key: String,
+    val title: String, val slug: String, val markdown: String, val mode: String,
+    val categories: List<String>, val tags: List<String>,
+    val updatedAt: Long, val source: String
+)
+
+fun versionKey(postName: String?, draftId: String): String =
+    postName?.let { "post:$it" } ?: "draft:$draftId"
 
 class Store(context: Context) {
     private val prefs = context.getSharedPreferences("halo_admin", Context.MODE_PRIVATE)
@@ -171,5 +186,152 @@ class Store(context: Context) {
                 .put("updatedAt", d.updatedAt))
         }
         prefs.edit().putString("drafts", arr.toString()).apply()
+    }
+
+    // ---- Article history versions (local snapshots, newest first) ----
+    fun versions(siteUrl: String, key: String): List<PostVersion> =
+        versionsAll().filter { it.siteUrl == siteUrl && it.key == key }
+            .sortedByDescending { it.updatedAt }
+
+    /** Add a snapshot. Skips blank content and content identical to the
+     *  newest snapshot of the same article; keeps the newest 20 per article.
+     *  Returns true when a version was stored. */
+    fun addVersion(v: PostVersion): Boolean {
+        if (v.title.isBlank() && v.markdown.isBlank()) return false
+        val existing = versions(v.siteUrl, v.key)
+        val latest = existing.firstOrNull()
+        if (latest != null && latest.title == v.title && latest.markdown == v.markdown &&
+            latest.mode == v.mode) return false
+        if (existing.any { it.id == v.id }) return false
+        val kept = (listOf(v) + existing).sortedByDescending { it.updatedAt }.take(20)
+        val others = versionsAll().filterNot { it.siteUrl == v.siteUrl && it.key == v.key }
+        writeVersions(others + kept)
+        return true
+    }
+
+    fun deleteVersion(id: String) = writeVersions(versionsAll().filter { it.id != id })
+
+    /** After a new post is first saved/published, its history moves from the
+     *  local draft key to the server post key so it stays with the article. */
+    fun rekeyVersions(siteUrl: String, oldKey: String, postName: String) {
+        if (postName.isBlank() || oldKey == "post:$postName") return
+        val all = versionsAll()
+        if (all.none { it.siteUrl == siteUrl && it.key == oldKey }) return
+        val moved = all.map {
+            if (it.siteUrl == siteUrl && it.key == oldKey)
+                it.copy(key = "post:$postName", postName = postName) else it
+        }
+        // Re-apply the 20-per-article cap for the merged key.
+        val merged = moved.filter { it.siteUrl == siteUrl && it.key == "post:$postName" }
+            .sortedByDescending { it.updatedAt }.take(20)
+        val others = moved.filterNot { it.siteUrl == siteUrl && it.key == "post:$postName" }
+        writeVersions(others + merged)
+    }
+
+    /** Startup migration: local drafts of existing posts become history
+     *  versions of that article and leave the draft list (the post list only
+     *  shows server posts plus unpublished new-post drafts). Duplicate
+     *  same-title unpublished drafts merge: the newest stays as the single
+     *  未发布草稿 entry, older copies become its history versions.
+     *  Nothing is dropped without landing in history first. */
+    fun migrateDraftsToVersions() {
+        // No dedupe first: every old copy must land in history, not be
+        // collapsed away (e.g. two local drafts of the same article).
+        val all = draftsAll()
+        // Existing-post drafts -> history of that post.
+        all.filter { it.postName != null }.forEach { d ->
+            addVersion(PostVersion(
+                id = "mig-${d.id}-${d.updatedAt}", siteUrl = d.siteUrl,
+                postName = d.postName, key = versionKey(d.postName, d.id),
+                title = d.title, slug = d.slug, markdown = d.markdown, mode = d.mode,
+                categories = d.categories, tags = d.tags,
+                updatedAt = d.updatedAt, source = "本地草稿迁移"))
+        }
+        // Unpublished drafts: merge same site + same non-blank title, the
+        // newest stays as the single entry, older copies become its history.
+        val keep = mutableListOf<LocalDraft>()
+        val fresh = all.filter { it.postName == null }
+        keep += fresh.filter { it.title.isBlank() }
+            .distinctBy { it.siteUrl + "|" + it.id }
+        fresh.filter { it.title.isNotBlank() }
+            .groupBy { it.siteUrl + "|" + it.title.trim() }
+            .values.forEach { group ->
+                val sorted = group.sortedByDescending { it.updatedAt }
+                val head = sorted.first()
+                keep += head
+                sorted.drop(1).forEach { d ->
+                    addVersion(PostVersion(
+                        id = "mig-${d.id}-${d.updatedAt}", siteUrl = d.siteUrl,
+                        postName = null, key = versionKey(null, head.id),
+                        title = d.title, slug = d.slug, markdown = d.markdown, mode = d.mode,
+                        categories = d.categories, tags = d.tags,
+                        updatedAt = d.updatedAt, source = "本地草稿迁移"))
+                }
+            }
+        writeDrafts(keep)
+    }
+
+    /** A not-yet-published draft whose title exactly matches one server post
+     *  belongs to that article (older builds could leave such copies): move
+     *  it into that post's history instead of showing it in the list.
+     *  Ambiguous titles (several server posts) are left untouched. */
+    fun migrateTitleMatchedDrafts(siteUrl: String, serverPosts: List<Pair<String, String>>) {
+        // One-time legacy cleanup per site, so a genuinely new same-title
+        // draft written later is never swept into an old article's history.
+        val flag = "title_mig_" + siteUrl.hashCode()
+        if (prefs.getBoolean(flag, false)) return
+        prefs.edit().putBoolean(flag, true).apply()
+        val byTitle = serverPosts.filter { it.second.isNotBlank() }.groupBy { it.second.trim() }
+        val matched = draftsAll().filter { d -> d.siteUrl == siteUrl &&
+            d.postName == null && d.title.isNotBlank() &&
+                byTitle[d.title.trim()]?.size == 1
+        }
+        if (matched.isEmpty()) return
+        matched.forEach { d ->
+            val postName = byTitle[d.title.trim()]!!.first().first
+            addVersion(PostVersion(
+                id = "mig-${d.id}-${d.updatedAt}", siteUrl = siteUrl,
+                postName = postName, key = versionKey(postName, d.id),
+                title = d.title, slug = d.slug, markdown = d.markdown, mode = d.mode,
+                categories = d.categories, tags = d.tags,
+                updatedAt = d.updatedAt, source = "本地草稿迁移"))
+        }
+        val ids = matched.map { it.id }.toSet()
+        writeDrafts(draftsAll().filter { it.id !in ids })
+    }
+
+    private fun versionsAll(): List<PostVersion> {
+        val raw = prefs.getString("post_versions", null) ?: return emptyList()
+        val arr = try { JSONArray(raw) } catch (e: Exception) { return emptyList() }
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            fun list(key: String): List<String> {
+                val a = o.optJSONArray(key) ?: return emptyList()
+                return (0 until a.length()).map { a.optString(it) }
+            }
+            PostVersion(
+                id = o.optString("id"), siteUrl = o.optString("siteUrl"),
+                postName = o.optString("postName").ifBlank { null },
+                key = o.optString("key"), title = o.optString("title"),
+                slug = o.optString("slug"), markdown = o.optString("markdown"),
+                mode = o.optString("mode", "markdown"),
+                categories = list("categories"), tags = list("tags"),
+                updatedAt = o.optLong("updatedAt"), source = o.optString("source"))
+        }
+    }
+
+    private fun writeVersions(list: List<PostVersion>) {
+        val arr = JSONArray()
+        list.forEach { v ->
+            arr.put(JSONObject()
+                .put("id", v.id).put("siteUrl", v.siteUrl)
+                .put("postName", v.postName ?: "").put("key", v.key)
+                .put("title", v.title).put("slug", v.slug)
+                .put("markdown", v.markdown).put("mode", v.mode)
+                .put("categories", JSONArray(v.categories))
+                .put("tags", JSONArray(v.tags))
+                .put("updatedAt", v.updatedAt).put("source", v.source))
+        }
+        prefs.edit().putString("post_versions", arr.toString()).apply()
     }
 }
