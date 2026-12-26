@@ -35,7 +35,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -58,6 +57,16 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.shadow.InnerShadow
+import com.kyant.backdrop.shadow.Shadow
 
 // Editor design (apple-design review): Notes-like content layer (opaque grouped
 // background, 17sp body / 28sp title, monochrome controls, accent only for the
@@ -102,14 +111,52 @@ object PublishCenter {
     fun dismiss() { state = State.Idle }
 }
 
+
+/** Editor liquid glass (apple-design): glass only on functional layer
+ *  (top capsules, segmented, floating toolbar), never on body content.
+ *  Content is recorded via layerBackdrop; glass controls live outside it. */
+@Composable
+private fun Modifier.editorGlass(level: Int, backdrop: Backdrop,
+                                 shape: RoundedCornerShape): Modifier {
+    val dark = isSystemInDarkTheme()
+    return if (level == 0) {
+        this.shadow(8.dp, shape).clip(shape)
+            .background(if (dark) Color(0xFF1C1C1E) else Color.White)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), shape)
+    } else {
+        this.drawBackdrop(
+            backdrop = backdrop, shape = { shape },
+            effects = {
+                vibrancy()
+                if (level == 2) {
+                    blur(6f.dp.toPx())
+                    lens(24f.dp.toPx(), 32f.dp.toPx(), depthEffect = true, chromaticAberration = true)
+                } else {
+                    blur(10f.dp.toPx())
+                    lens(18f.dp.toPx(), 22f.dp.toPx())
+                }
+            },
+            highlight = { Highlight.Default.copy(alpha = if (level == 2) 1f else 0.8f) },
+            shadow = { Shadow.Default },
+            innerShadow = if (level == 2) ({ InnerShadow(radius = 8.dp, alpha = 0.6f) }) else null,
+            onDrawSurface = {
+                drawRect(if (dark) Color(0xFF121212).copy(alpha = 0.35f)
+                         else Color(0xFFFAFAFA).copy(alpha = 0.4f))
+            }
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditorScreen(
     store: Store, site: Site, cookie: String,
     detail: PostDetail?, localDraft: LocalDraft?,
     onClose: () -> Unit, onDone: (String) -> Unit,
-    onMinimize: () -> Unit = onClose
+    onMinimize: () -> Unit = onClose,
+    glassLevel: Int = 1
 ) {
+    val editorBackdrop = rememberLayerBackdrop()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
@@ -427,69 +474,10 @@ fun EditorScreen(
             }
             .clip(RoundedCornerShape((28f * backProgress).dp))
             .background(MaterialTheme.colorScheme.background)
+            .layerBackdrop(editorBackdrop)
             .statusBarsPadding().imePadding()
     ) {
-        // Top bar: back + autosave status | settings + prominent publish.
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = { closeEditor() }, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Filled.ArrowBackIosNew, "返回", Modifier.size(20.dp))
-            }
-            Text(
-                when {
-                    busy != null -> busy!!
-                    savedLabel.isNotBlank() -> savedLabel
-                    detail != null -> if (detail.phase == "PUBLISHED") "已发布" else "草稿"
-                    else -> "新文章"
-                },
-                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(onClick = { showPreview = true }, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Outlined.Visibility, "预览文章", Modifier.size(22.dp))
-            }
-            IconButton(
-                onClick = { refreshHistory(); previewVersion = null; showHistory = true },
-                modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Outlined.History, "历史版本", Modifier.size(22.dp))
-            }
-            IconButton(onClick = { showSettings = true }, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Outlined.Tune, "文章设置", Modifier.size(22.dp))
-            }
-            Button(
-                onClick = { save(publish = true) }, enabled = busy == null,
-                shape = CircleShape, contentPadding = PaddingValues(horizontal = 18.dp),
-                modifier = Modifier.height(38.dp)
-            ) { Text("发布", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
-        }
-
-        // Apple segmented control: 富文本 | Markdown
-        Row(
-            Modifier.padding(horizontal = 20.dp).fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(2.dp)
-        ) {
-            listOf(EditorMode.Rich to "富文本", EditorMode.Markdown to "Markdown").forEach { (m, label) ->
-                val selected = mode == m
-                Box(
-                    Modifier.weight(1f).height(34.dp)
-                        .then(if (selected) Modifier.shadow(2.dp, RoundedCornerShape(8.dp)) else Modifier)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (selected) MaterialTheme.colorScheme.surface else Color.Transparent)
-                        .clickable { switchMode(m) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(label, fontSize = 14.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = MaterialTheme.colorScheme.onSurface)
-                }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-
+        Spacer(Modifier.height(112.dp))
         if (error != null) {
             Text(error!!, color = MaterialTheme.colorScheme.error, fontSize = 13.sp,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
@@ -548,13 +536,87 @@ fun EditorScreen(
             Spacer(Modifier.height(40.dp))
         }
 
+        Spacer(Modifier.height(72.dp))
+    }
+    Column(Modifier.fillMaxWidth().statusBarsPadding()) {
+        // Top bar: back + autosave status | settings + prominent publish.
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Back: standalone glass circle capsule
+            Box(Modifier.size(44.dp).editorGlass(glassLevel, editorBackdrop, RoundedCornerShape(22.dp))
+                .clickable { closeEditor() }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.ArrowBackIosNew, "返回", Modifier.size(20.dp))
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                when {
+                    busy != null -> busy!!
+                    savedLabel.isNotBlank() -> savedLabel
+                    detail != null -> if (detail.phase == "PUBLISHED") "已发布" else "草稿"
+                    else -> "新文章"
+                },
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            Row(Modifier.editorGlass(glassLevel, editorBackdrop, RoundedCornerShape(22.dp))
+                .padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { showPreview = true }, modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Outlined.Visibility, "预览文章", Modifier.size(22.dp))
+            }
+            IconButton(
+                onClick = { refreshHistory(); previewVersion = null; showHistory = true },
+                modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Outlined.History, "历史版本", Modifier.size(22.dp))
+            }
+            IconButton(onClick = { showSettings = true }, modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Outlined.Tune, "文章设置", Modifier.size(22.dp))
+            }
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = { save(publish = true) }, enabled = busy == null,
+                shape = CircleShape, contentPadding = PaddingValues(horizontal = 18.dp),
+                modifier = Modifier.height(44.dp)
+            ) { Text("发布", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+        }
+
+        // Apple segmented control: 富文本 | Markdown
+        Row(
+            Modifier.padding(horizontal = 20.dp).fillMaxWidth()
+                .editorGlass(glassLevel, editorBackdrop, RoundedCornerShape(14.dp))
+                .padding(3.dp)
+        ) {
+            listOf(EditorMode.Rich to "富文本", EditorMode.Markdown to "Markdown").forEach { (m, label) ->
+                val selected = mode == m
+                Box(
+                    Modifier.weight(1f).height(34.dp)
+                        .then(if (selected) Modifier.shadow(2.dp, RoundedCornerShape(8.dp)) else Modifier)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent)
+                        .clickable { switchMode(m) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(label, fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = MaterialTheme.colorScheme.onSurface)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+
+    }
+    Box(Modifier.align(Alignment.BottomCenter).imePadding().navigationBarsPadding()
+        .padding(horizontal = 12.dp, vertical = 10.dp)) {
         // Formatting toolbar (functional layer above keyboard).
         EditorToolbar(
             mode = mode, richState = richState,
             onMarkdownWrap = { before, after -> mdValue = wrapSelection(mdValue, before, after) },
             onMarkdownLinePrefix = { prefix -> mdValue = prefixLine(mdValue, prefix) },
             onImage = { imagePicker.launch("image/*") },
-            onLink = { linkUrl = ""; showLinkDialog = true }
+            onLink = { linkUrl = ""; showLinkDialog = true },
+            glassLevel = glassLevel, backdrop = editorBackdrop
         )
     }
     }
@@ -778,7 +840,9 @@ fun EditorScreen(
     }
 
     if (showPreview) {
-        // In-app preview sheet, back closes only this layer.
+        // Full-screen in-app preview (never an external browser): the
+        // article rendered like a blog post page inside Halo Studio,
+        // back closes only this layer.
         val bodyHtml = remember(showPreview, mode, mdValue.text) {
             if (mode == EditorMode.Markdown)
                 RichTextState().setMarkdown(mdValue.text).toHtml()
@@ -1000,7 +1064,7 @@ private fun ChipFlow(items: List<Taxon>, selected: Set<String>, onToggle: (Taxon
         items.forEach { taxon ->
             val on = taxon.name in selected
             Row(
-                Modifier.heightIn(min = 38.dp).clip(CircleShape)
+                Modifier.heightIn(min = 44.dp).clip(CircleShape)
                     .background(if (on) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.surfaceVariant)
                     .clickable { onToggle(taxon) }
@@ -1023,16 +1087,16 @@ private fun EditorToolbar(
     mode: EditorMode, richState: RichTextState,
     onMarkdownWrap: (String, String) -> Unit,
     onMarkdownLinePrefix: (String) -> Unit,
-    onImage: () -> Unit, onLink: () -> Unit
+    onImage: () -> Unit, onLink: () -> Unit,
+    glassLevel: Int = 1, backdrop: Backdrop? = null
 ) {
     val span = richState.currentSpanStyle
     val heading = richState.currentHeadingStyle
     Row(
         Modifier.fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface)
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            .then(if (backdrop != null) Modifier.editorGlass(glassLevel, backdrop, RoundedCornerShape(26.dp))
+                  else Modifier.clip(RoundedCornerShape(26.dp)).background(MaterialTheme.colorScheme.surface))
             .horizontalScroll(rememberScrollState())
-            .navigationBarsPadding()
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1158,9 +1222,11 @@ private fun insertAtCursor(value: TextFieldValue, text: String): TextFieldValue 
     return TextFieldValue(newText, TextRange(sel.start + text.length))
 }
 
-/** In-app article preview sheet (v0.2.3): cover, title, meta and body
- *  rendered natively. Same component inside the editor and from the
- *  post list long-press menu. */
+/** Full-screen immersive article preview embedded in the app, rendered
+ *  natively with Compose (no WebView, no external browser): cover, title,
+ *  meta and body typeset like the blog's article page, Apple typography,
+ *  system font, 44dp back target. Same component inside the editor and
+ *  from the post list long-press menu. */
 sealed interface PreviewBlock {
     data class Text(val text: androidx.compose.ui.text.AnnotatedString,
                     val kind: String) : PreviewBlock
@@ -1196,7 +1262,7 @@ fun parsePreviewHtml(html: String, baseUrl: String): List<PreviewBlock> {
             val t = decode(textPart)
             if (t.isBlank() && builder.toAnnotatedString().text.isEmpty()) continue
             if (styleStack.isEmpty()) builder.append(t)
-            else builder.withStyle(styleStack.reduce { a, b -> a.merge(b) }) { append(t) }
+            else { builder.pushStyle(styleStack.reduce { a, b -> a.merge(b) }); builder.append(t); builder.pop() }
             continue
         }
         val closing = m.groupValues[1] == "/"
@@ -1287,7 +1353,6 @@ fun PreviewImage(url: String, modifier: Modifier = Modifier) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ArticlePreview(title: String, meta: String, cover: String,
                    bodyHtml: String, baseUrl: String, onClose: () -> Unit) {
@@ -1299,21 +1364,24 @@ fun ArticlePreview(title: String, meta: String, cover: String,
             else -> baseUrl.trimEnd('/') + "/" + it
         }
     }
-    ModalBottomSheet(onDismissRequest = onClose,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+    Column(
+        Modifier.fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+    ) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("预览", fontSize = 28.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f))
             IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Filled.Close, "关闭", Modifier.size(24.dp))
+                Icon(Icons.Filled.ArrowBackIosNew, "返回", Modifier.size(20.dp))
             }
+            Text("预览", fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f))
         }
         SelectionContainer {
             Column(
-                Modifier.fillMaxWidth().heightIn(max = 640.dp).verticalScroll(rememberScrollState())
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                     .padding(horizontal = 22.dp)
                     .padding(bottom = 64.dp)
             ) {
