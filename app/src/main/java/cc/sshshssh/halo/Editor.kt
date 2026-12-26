@@ -93,6 +93,9 @@ object PublishCenter {
     }
     var state by mutableStateOf<State>(State.Idle)
         private set
+    /** Set by the app shell: a background job hitting a dead session
+     *  sends the user straight back to the login screen. */
+    @Volatile var onAuthExpired: (() -> Unit)? = null
     private var retryAction: (() -> Unit)? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -113,6 +116,9 @@ object PublishCenter {
                 // App-scoped scope should not cancel; if it ever does,
                 // show Chinese + retry, never the raw coroutine message.
                 state = State.Failed(HaloApi.friendlyError(e))
+            } catch (e: AuthExpiredException) {
+                state = State.Idle
+                onAuthExpired?.invoke()
             } catch (e: Exception) {
                 state = State.Failed(HaloApi.friendlyError(e))
             }
@@ -388,7 +394,8 @@ fun EditorScreen(
                 store.rekeyVersions(site.url, historyKey, savedName)
                 store.deleteDraft(draftId)
                 onDone("草稿已保存到博客")
-            } catch (e: Exception) {
+            } catch (e: AuthExpiredException) { PublishCenter.onAuthExpired?.invoke() }
+            catch (e: Exception) {
                 error = HaloApi.friendlyError(e)
             }
             busy = null
@@ -402,7 +409,8 @@ fun EditorScreen(
             try {
                 HaloApi.unpublishPost(site.url, cookie, name)
                 onDone("已取消发布，文章回到草稿")
-            } catch (e: Exception) { error = HaloApi.friendlyError(e) }
+            } catch (e: AuthExpiredException) { PublishCenter.onAuthExpired?.invoke() }
+            catch (e: Exception) { error = HaloApi.friendlyError(e) }
             busy = null
         }
     }
@@ -432,7 +440,8 @@ fun EditorScreen(
                 } else {
                     richState.insertHtmlAfterSelection("<p><img src=\"$url\" alt=\"\" /></p>")
                 }
-            } catch (e: Exception) {
+            } catch (e: AuthExpiredException) { PublishCenter.onAuthExpired?.invoke() }
+            catch (e: Exception) {
                 error = HaloApi.friendlyError(e)
             }
             busy = null
@@ -750,7 +759,8 @@ fun EditorScreen(
                                 categories = categories + created
                                 selectedCategories = selectedCategories + created.name
                                 newCategory = ""
-                            } catch (e: Exception) { error = HaloApi.friendlyError(e) }
+                            } catch (e: AuthExpiredException) { PublishCenter.onAuthExpired?.invoke() }
+                            catch (e: Exception) { error = HaloApi.friendlyError(e) }
                             creatingTaxon = null
                         }
                     }
@@ -779,7 +789,8 @@ fun EditorScreen(
                                 tags = tags + created
                                 selectedTags = selectedTags + created.name
                                 newTag = ""
-                            } catch (e: Exception) { error = HaloApi.friendlyError(e) }
+                            } catch (e: AuthExpiredException) { PublishCenter.onAuthExpired?.invoke() }
+                            catch (e: Exception) { error = HaloApi.friendlyError(e) }
                             creatingTaxon = null
                         }
                     }

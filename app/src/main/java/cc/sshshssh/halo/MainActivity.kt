@@ -182,9 +182,39 @@ fun App(store: Store, activity: MainActivity) {
     var showSwitcher by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Pair<PostDetail?, LocalDraft?>?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var loginNotice by remember { mutableStateOf<String?>(null) }
     var refreshKey by remember { mutableIntStateOf(0) }
     // Content layer recorded for the liquid-glass tab bar (Kyant0 backdrop).
     val backdrop = rememberLayerBackdrop()
+
+    // Session expired anywhere (home/posts/editor/background publish):
+    // clear only this site's session and go straight back to the login
+    // screen, keeping the site card + remembered username so the user
+    // just re-enters the password. Never strand them on red home text.
+    fun onAuthExpired() {
+        store.clearSession(site.url)
+        HaloApi.forgetCookie(site.url)
+        editing = null
+        loginNotice = "登录已过期，请重新登录"
+        cookie = null
+    }
+    val siteState = rememberUpdatedState(site)
+    DisposableEffect(store) {
+        // Persist every remember-me/session rotation the server sends,
+        // otherwise the stale token is later judged cookie theft and
+        // the whole session is killed server-side (see Api.kt).
+        HaloApi.onCookieUpdated = { origin, merged ->
+            store.sites().firstOrNull { it.url.trimEnd('/') == origin }?.let { s ->
+                store.saveSession(s.url, merged)
+                if (s.url == siteState.value.url) cookie = merged
+            }
+        }
+        PublishCenter.onAuthExpired = { onAuthExpired() }
+        onDispose {
+            HaloApi.onCookieUpdated = null
+            PublishCenter.onAuthExpired = null
+        }
+    }
 
     // Switch to a site: reuse its saved encrypted session when present,
     // only fall through to the login screen for sites never logged in.
@@ -206,7 +236,8 @@ fun App(store: Store, activity: MainActivity) {
                 val detail = HaloApi.postDetail(site.url, cookie!!, item)
                 val local = store.drafts(site.url).firstOrNull { it.postName == item.name }
                 editing = detail to local
-            } catch (e: Exception) { notice = HaloApi.friendlyError(e) }
+            } catch (e: AuthExpiredException) { onAuthExpired() }
+            catch (e: Exception) { notice = HaloApi.friendlyError(e) }
         }
     }
 
@@ -249,10 +280,10 @@ fun App(store: Store, activity: MainActivity) {
     }
 
     if (cookie == null) {
-        LoginScreen(store, sites, site,
+        LoginScreen(store, sites, site, loginNotice,
             onSiteChange = { site = it; store.currentSiteUrl = it.url; cookie = store.session(it.url) },
             onSitesChanged = { sites = store.sites().filter { it.url.isNotBlank() } },
-            onLoggedIn = { c -> cookie = c; unlocked = true })
+            onLoggedIn = { c -> cookie = c; unlocked = true; loginNotice = null })
         return
     }
     if (!unlocked) {
@@ -300,11 +331,13 @@ fun App(store: Store, activity: MainActivity) {
             when (currentTab) {
                 Tab.Home -> HomeScreen(site, cookie!!, refreshKey,
                     onWrite = { editing = null to null },
-                    onOpenPost = { openPost(it) })
+                    onOpenPost = { openPost(it) },
+                    onAuthExpired = { onAuthExpired() })
                 Tab.Posts -> PostsScreen(store, site, cookie!!, refreshKey, glassLevel, backdrop,
                     onWrite = { editing = null to null },
                     onOpenPost = { openPost(it) },
-                    onOpenDraft = { draft -> editing = null to draft })
+                    onOpenDraft = { draft -> editing = null to draft },
+                    onAuthExpired = { onAuthExpired() })
                 Tab.Comments -> Placeholder("评论", "评论审核、回复与删除将在里程碑 3 上线", Icons.Outlined.ChatBubbleOutline)
                 Tab.Files -> Placeholder("附件", "附件浏览、上传与删除将在里程碑 3 上线", Icons.Outlined.FolderOpen)
                 Tab.More -> MoreScreen(store, activity, site, glassLevel,
@@ -567,7 +600,7 @@ fun SiteAvatar(base: String, size: Int = 52) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LoginScreen(
-    store: Store, sites: List<Site>, site: Site,
+    store: Store, sites: List<Site>, site: Site, loginNotice: String? = null,
     onSiteChange: (Site) -> Unit, onSitesChanged: () -> Unit, onLoggedIn: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -575,7 +608,9 @@ fun LoginScreen(
     var password by remember { mutableStateOf("") }
     var remember by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    // Arriving here from an expired session explains itself in place
+    // (apple-design feedback: say what happened where the fix happens).
+    var error by remember(site.url) { mutableStateOf(loginNotice) }
     var showPicker by remember { mutableStateOf(false) }
     var passwordVisible by remember { mutableStateOf(false) }
     val hasSite = sites.any { it.url.isNotBlank() } && site.url.isNotBlank()
@@ -868,13 +903,14 @@ fun LargeTitle(title: String, subtitle: String? = null) {
 
 @Composable
 fun HomeScreen(site: Site, cookie: String, refreshKey: Int, onWrite: () -> Unit,
-               onOpenPost: (PostItem) -> Unit) {
+               onOpenPost: (PostItem) -> Unit, onAuthExpired: () -> Unit = {}) {
     var data by remember { mutableStateOf<Overview?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(site.url, refreshKey) {
         try { data = HaloApi.overview(site.url, cookie) }
         catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = HaloApi.friendlyError(e) }
+        catch (e: AuthExpiredException) { onAuthExpired() }
+        catch (e: Exception) { error = HaloApi.friendlyError(e) }
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item { LargeTitle(site.name.ifBlank { "首页" }, site.url.removePrefix("https://")) }
@@ -960,7 +996,7 @@ fun PostRow(post: PostItem, onLongPress: (() -> Unit)? = null, onClick: () -> Un
 fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 glassLevel: Int, backdrop: Backdrop,
                 onWrite: () -> Unit, onOpenPost: (PostItem) -> Unit,
-                onOpenDraft: (LocalDraft) -> Unit) {
+                onOpenDraft: (LocalDraft) -> Unit, onAuthExpired: () -> Unit = {}) {
     var posts by remember { mutableStateOf<List<PostItem>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var menuPost by remember { mutableStateOf<PostItem?>(null) }
@@ -975,6 +1011,7 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
         PublishCenter.launch {
             try { posts = HaloApi.posts(site.url, cookie, 1, 50).second; error = null }
             catch (e: CancellationException) { throw e }
+            catch (e: AuthExpiredException) { onAuthExpired() }
             catch (e: Exception) { error = HaloApi.friendlyError(e) }
         }
     }
@@ -1006,7 +1043,8 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
             store.migrateTitleMatchedDrafts(site.url, fetched.map { it.name to it.title })
             drafts = unpublishedDrafts()
         } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = HaloApi.friendlyError(e) }
+        catch (e: AuthExpiredException) { onAuthExpired() }
+        catch (e: Exception) { error = HaloApi.friendlyError(e) }
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item {
