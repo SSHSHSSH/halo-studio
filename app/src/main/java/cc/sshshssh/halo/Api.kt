@@ -40,7 +40,7 @@ data class PostDetail(
 
 data class Overview(val posts: Int, val comments: Int, val attachments: Int, val visits: Int, val recent: List<PostItem>)
 
-open class ApiException(message: String) : Exception(message)
+open class ApiException(message: String, val code: Int = 0) : Exception(message)
 
 /** Session is gone (401 / redirect to login). UI must clear the saved
  *  session and return to the login screen instead of showing red text
@@ -350,6 +350,30 @@ object HaloApi {
         else -> e.message ?: "操作失败，草稿已保留"
     }
 
+    /** Turn Halo schema-violation details like
+     *  "[/spec/title: must be at least 1 characters long, ...] of schema ..."
+     *  into plain Chinese naming the field, instead of showing raw paths
+     *  that get truncated in the pill (v0.2.7 screenshot). */
+    private fun translateServerDetail(detail: String): String {
+        val fields = mapOf(
+            "title" to "文章标题", "slug" to "链接名（slug）", "displayName" to "名称",
+            "visible" to "可见性", "cover" to "封面图", "excerpt" to "摘要",
+            "categories" to "分类", "tags" to "标签", "publish" to "发布状态"
+        )
+        val hits = Regex("/spec/(\\w+): ([^,\\]]+)").findAll(detail).toList()
+        if (hits.isEmpty()) return detail
+        return hits.joinToString("；") { m ->
+            val label = fields[m.groupValues[1]] ?: m.groupValues[1]
+            val reason = m.groupValues[2].trim()
+            when {
+                reason.contains("at least 1") || reason.contains("must not be blank") ->
+                    "$label 不能为空"
+                reason.contains("required") -> "$label 是必填项"
+                else -> "$label 不符合要求（$reason）"
+            }
+        }
+    }
+
     private fun requestJson(method: String, url: String, cookie: String, body: JSONObject?): JSONObject {
         // Transient connection aborts (tunnel/NAT closing sockets) are
         // retried on a fresh connection with backoff. PUT publish/update
@@ -386,7 +410,11 @@ object HaloApi {
                 val o = JSONObject(text)
                 o.optString("detail").ifBlank { o.optString("title") }
             } catch (e: Exception) { "" }
-            throw ApiException(if (detail.isBlank()) "请求失败（${c.code}），草稿已保留" else "服务器拒绝了这次操作：$detail（草稿已保留）")
+            throw ApiException(
+                if (detail.isBlank()) "请求失败（${c.code}），草稿已保留"
+                else "服务器拒绝了这次操作：${translateServerDetail(detail)}（草稿已保留）",
+                c.code
+            )
         }
         return if (text.isBlank()) JSONObject() else JSONObject(text)
     }
@@ -476,9 +504,24 @@ object HaloApi {
             val head = getJson(
                 "$base/apis/api.console.halo.run/v1alpha1/posts/${item.name}/head-content", cookie)
             val contentObj = head.optJSONObject("content") ?: head
+            // Title/slug/categories/tags must come from the fetched post
+            // spec, not the list item: the publish fallback calls this with
+            // a stub item (blank title), and trusting the stub re-saved the
+            // article with an empty title -> 400 [/spec/title: must be at
+            // least 1 characters long] (v0.2.7 screenshot, reproduced locally).
+            val spec = postJson?.optJSONObject("spec")
+            fun specList(key: String): List<String>? =
+                spec?.optJSONArray(key)?.let { a ->
+                    (0 until a.length()).mapNotNull { a.optString(it).ifBlank { null } }
+                }
             PostDetail(
-                name = item.name, title = item.title, slug = item.slug, phase = item.phase,
-                categories = item.categories, tags = item.tags,
+                name = item.name,
+                title = spec?.optString("title")?.ifBlank { null } ?: item.title,
+                slug = spec?.optString("slug")?.ifBlank { null } ?: item.slug,
+                phase = postJson?.optJSONObject("status")?.optString("phase")
+                    ?.ifBlank { null } ?: item.phase,
+                categories = specList("categories") ?: item.categories,
+                tags = specList("tags") ?: item.tags,
                 raw = contentObj.optString("raw"), content = contentObj.optString("content"),
                 rawType = contentObj.optString("rawType", "html"),
                 postJson = postJson
@@ -497,8 +540,10 @@ object HaloApi {
             .put("metadata", JSONObject().put("name", "").put("generateName", "post-"))
             .put("spec", JSONObject())
         val spec = post.optJSONObject("spec") ?: JSONObject().also { post.put("spec", it) }
-        spec.put("title", title)
-        spec.put("slug", slug)
+        // Never blank out an existing title/slug: Halo schema requires
+        // both at least 1 character (console always sends the full spec).
+        if (title.isNotBlank() || spec.optString("title").isBlank()) spec.put("title", title)
+        if (slug.isNotBlank() || spec.optString("slug").isBlank()) spec.put("slug", slug)
         if (!spec.has("template")) spec.put("template", "")
         if (!spec.has("cover")) spec.put("cover", "")
         if (!spec.has("deleted")) spec.put("deleted", false)
@@ -533,13 +578,41 @@ object HaloApi {
         raw: String, content: String, rawType: String,
         settings: PostSettings = PostSettings()
     ): String = withContext(Dispatchers.IO) {
-        val payload = postPayload(detail, title, slug, categories, tags, raw, content, rawType, settings)
-        val resp = if (detail == null)
-            requestJson("POST", "$base/apis/api.console.halo.run/v1alpha1/posts", cookie, payload)
-        else
-            requestJson("PUT", "$base/apis/api.console.halo.run/v1alpha1/posts/${detail.name}", cookie, payload)
-        resp.optJSONObject("metadata")?.optString("name")?.ifBlank { detail?.name ?: "" }
-            ?: detail?.name ?: throw ApiException("保存成功但未返回文章标识")
+        if (detail == null) {
+            val payload = postPayload(null, title, slug, categories, tags, raw, content, rawType, settings)
+            val resp = requestJson("POST", "$base/apis/api.console.halo.run/v1alpha1/posts", cookie, payload)
+            return@withContext resp.optJSONObject("metadata")?.optString("name")?.ifBlank { null }
+                ?: throw ApiException("保存成功但未返回文章标识")
+        }
+        // Update like the Halo console: PUT {post, content} to the console
+        // endpoint. The server reconciler bumps metadata.version right
+        // after saves, so a PUT can 409 on a stale version (reproduced
+        // locally); refetch the fresh post object and retry, keeping the
+        // caller's title/content (blank title/slug fall back to spec).
+        val detailName = detail.name
+        var current: PostDetail = detail
+        var lastError: ApiException? = null
+        repeat(3) { attempt ->
+            try {
+                val payload = postPayload(current,
+                    title.ifBlank { current.title }, slug.ifBlank { current.slug },
+                    categories, tags, raw, content, rawType, settings)
+                val resp = requestJson("PUT",
+                    "$base/apis/api.console.halo.run/v1alpha1/posts/$detailName", cookie, payload)
+                return@withContext resp.optJSONObject("metadata")?.optString("name")
+                    ?.ifBlank { detailName } ?: detailName
+            } catch (e: ApiException) {
+                if (e.code != 409) throw e
+                lastError = e
+                if (attempt < 2) {
+                    Thread.sleep(700L * (attempt + 1))
+                    current = postDetail(base, cookie,
+                        PostItem(detailName, current.title, current.slug, current.phase,
+                            "", "", 0, 0, current.categories, current.tags))
+                }
+            }
+        }
+        throw lastError ?: ApiException("保存失败，草稿已保留，点重试")
     }
 
     /** Current phase of a post, or null when it cannot be read. */
