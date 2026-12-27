@@ -85,7 +85,7 @@ class Store(context: Context) {
 
     fun sites(): List<Site> {
         val raw = prefs.getString("sites", null) ?: return emptyList()
-        val arr = JSONArray(raw)
+        val arr = try { JSONArray(raw) } catch (e: Exception) { return emptyList() }
         return (0 until arr.length()).map {
             val o = arr.getJSONObject(it)
             Site(o.getString("url"), o.optString("name"), o.optString("username"))
@@ -221,7 +221,7 @@ class Store(context: Context) {
     // offline; processed on next list load when back online.
     fun pendingDeletes(siteUrl: String): List<String> {
         val raw = prefs.getString("pending_deletes", null) ?: return emptyList()
-        val arr = JSONArray(raw)
+        val arr = try { JSONArray(raw) } catch (e: Exception) { return emptyList() }
         return (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
             if (o.optString("siteUrl") == siteUrl) o.optString("postName").ifBlank { null } else null
@@ -249,7 +249,7 @@ class Store(context: Context) {
 
     private fun draftsAll(): List<LocalDraft> {
         val raw = prefs.getString("drafts", null) ?: return emptyList()
-        val arr = JSONArray(raw)
+        val arr = try { JSONArray(raw) } catch (e: Exception) { return emptyList() }
         return (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
             fun list(key: String): List<String> {

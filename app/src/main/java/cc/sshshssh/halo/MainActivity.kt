@@ -32,6 +32,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -150,7 +152,9 @@ class MainActivity : ComponentActivity() {
         val store = Store(this)
         // Legacy local drafts of existing posts become history versions;
         // saved sites and login sessions are untouched by the upgrade.
-        store.migrateDraftsToVersions()
+        // Startup must never die on legacy local data: migration is
+        // best-effort, saved sites/sessions are read independently.
+        try { store.migrateDraftsToVersions() } catch (e: Exception) { }
         setContent { HaloTheme { App(store, this) } }
     }
 
@@ -208,9 +212,16 @@ fun App(store: Store, activity: MainActivity) {
     var coldStartPromptDone by remember { mutableStateOf(false) }
     var showSwitcher by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Pair<PostDetail?, LocalDraft?>?>(null) }
+    // Milestone 3 overlays from 更多: 页面管理 / 分类标签, page editor.
+    var overlay by remember { mutableStateOf<String?>(null) }
+    var editingPage by remember { mutableStateOf<Pair<Boolean, PageDetail?>?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var loginNotice by remember { mutableStateOf<String?>(null) }
     var refreshKey by remember { mutableIntStateOf(0) }
+    // Attachment upload trigger: the glass upload button lives in the App
+    // overlay (outside the recorded backdrop); bumping this tick makes
+    // AttachmentsScreen launch its file picker.
+    var filesUploadTick by remember { mutableIntStateOf(0) }
     // Content layer recorded for the liquid-glass tab bar (Kyant0 backdrop).
     val backdrop = rememberLayerBackdrop()
 
@@ -284,6 +295,16 @@ fun App(store: Store, activity: MainActivity) {
         }
     }
 
+    fun openPage(item: PageItem) {
+        scope.launch {
+            try {
+                val detail = HaloApi.singlePageDetail(site.url, cookie!!, item)
+                editingPage = true to detail
+            } catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
+            catch (e: Exception) { notice = HaloApi.friendlyError(e) }
+        }
+    }
+
     // Fingerprint unlock only on cold start (first open): once unlocked the
     // app stays unlocked when backgrounded and resumed. Prompt from the
     // first ON_RESUME so the prompt does not race onResume and fail silently;
@@ -311,7 +332,7 @@ fun App(store: Store, activity: MainActivity) {
 
     // Predictive back: from any tab, gesture previews shrinking toward home.
     var backProgress by remember { mutableFloatStateOf(0f) }
-    PredictiveBackHandler(enabled = cookie != null && unlocked && tab != Tab.Home && editing == null && !showSwitcher) { flow ->
+    PredictiveBackHandler(enabled = cookie != null && unlocked && tab != Tab.Home && editing == null && overlay == null && editingPage == null && !showSwitcher) { flow ->
         try {
             flow.collect { backProgress = it.progress }
             tab = Tab.Home
@@ -387,9 +408,12 @@ fun App(store: Store, activity: MainActivity) {
                     onOpenPost = { openPost(it) },
                     onOpenDraft = { draft -> editing = null to draft },
                     onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) })
-                Tab.Comments -> Placeholder("评论", "评论审核、回复与删除将在里程碑 3 上线", Icons.Outlined.ChatBubbleOutline)
-                Tab.Files -> AttachmentsScreen(site, cookie!!, active, glassLevel,
-                    onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) })
+                Tab.Comments -> CommentsScreen(site, cookie!!, active, glassLevel,
+                    onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                    onNotice = { notice = it })
+                Tab.Files -> AttachmentsScreen(site, cookie!!, active, glassLevel, filesUploadTick,
+                    onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                    onNotice = { notice = it })
                 Tab.More -> MoreScreen(store, activity, site, glassLevel,
                     onGlassLevel = { glassLevel = it; store.glassLevel = it },
                     onLogout = {
@@ -402,7 +426,9 @@ fun App(store: Store, activity: MainActivity) {
                     },
                     onSwitchSite = { showSwitcher = true },
                     dashboardSection = dashboardSection,
-                    onDashboardSection = { dashboardSection = it; store.dashboardSection = it })
+                    onDashboardSection = { dashboardSection = it; store.dashboardSection = it },
+                    onOpenPages = { overlay = "pages" },
+                    onOpenTaxonomy = { overlay = "taxonomy" })
                 }
                 }
             }
@@ -429,6 +455,20 @@ fun App(store: Store, activity: MainActivity) {
                 Modifier.align(Alignment.TopEnd).statusBarsPadding()
                     .padding(top = 14.dp, end = 16.dp))
         }
+        // Attachment upload glass button hoisted here (functional layer,
+        // outside the recorded backdrop). Inside AttachmentsScreen it sat
+        // within layerBackdrop content and drawBackdrop sampled itself,
+        // crashing on startup because all tabs stay pre-composed.
+        if (tab == Tab.Files && editing == null && overlay == null && editingPage == null) {
+            Box(Modifier.align(Alignment.BottomEnd)
+                .padding(end = 20.dp, bottom = 104.dp)
+                .size(56.dp)
+                .liquidGlass(glassLevel, backdrop, RoundedCornerShape(28.dp))
+                .clickable { filesUploadTick++ },
+                contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Upload, "上传附件", Modifier.size(26.dp))
+            }
+        }
         PublishPill(glassLevel, backdrop, Modifier.align(Alignment.BottomCenter).padding(bottom = 92.dp))
         GlassTabBar(tab, { tab = it }, glassLevel, backdrop, Modifier.align(Alignment.BottomCenter))
         // Editor overlays the list (not a screen replacement) so the
@@ -439,6 +479,26 @@ fun App(store: Store, activity: MainActivity) {
                 onClose = { editing = null; refreshKey++ },
                 onDone = { msg -> editing = null; notice = msg; refreshKey++ },
                 onMinimize = { editing = null; refreshKey++ }, glassLevel = glassLevel)
+        }
+        if (overlay == "pages") {
+            PagesScreen(site, cookie!!, glassLevel, refreshKey,
+                onBack = { overlay = null },
+                onOpenPage = { openPage(it) },
+                onNewPage = { editingPage = true to null },
+                onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                onNotice = { notice = it })
+        }
+        if (overlay == "taxonomy") {
+            TaxonomyScreen(site, cookie!!, glassLevel,
+                onBack = { overlay = null },
+                onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                onNotice = { notice = it })
+        }
+        if (editingPage != null) {
+            PageEditorScreen(store, site, cookie!!, editingPage!!.second,
+                glassLevel = glassLevel,
+                onClose = { editingPage = null; refreshKey++ },
+                onDone = { msg -> editingPage = null; notice = msg; refreshKey++ })
         }
         if (showSwitcher) {
             SitePickerSheet(store, sites, site,
@@ -1220,6 +1280,26 @@ fun PostRow(post: PostItem, onLongPress: ((Rect) -> Unit)? = null, onClick: () -
 }
 
 @Composable
+fun FilterChipButton(label: String, active: Boolean, onClick: () -> Unit) {
+    Box(Modifier.clip(CircleShape)
+        .background(if (active) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surface)
+        .clickable { onClick() }
+        .padding(horizontal = 14.dp, vertical = 9.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, fontSize = 14.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (active) MaterialTheme.colorScheme.onPrimary
+                        else MaterialTheme.colorScheme.onSurface, maxLines = 1)
+            Icon(Icons.Filled.ArrowDropDown, null, Modifier.size(18.dp),
+                tint = if (active) MaterialTheme.colorScheme.onPrimary
+                       else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 glassLevel: Int, backdrop: Backdrop,
                 onWrite: () -> Unit, onOpenPost: (PostItem) -> Unit,
@@ -1234,6 +1314,29 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
     var previewPost by remember { mutableStateOf<Pair<PostItem, PostDetail>?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // Milestone 3: search + status/category/tag filters + pagination.
+    var query by remember(site.url) { mutableStateOf("") }
+    var phaseFilter by remember(site.url) { mutableIntStateOf(0) } // 0全部 1已发布 2草稿
+    var catFilter by remember(site.url) { mutableStateOf<Taxon?>(null) }
+    var tagFilter by remember(site.url) { mutableStateOf<Taxon?>(null) }
+    var filterTouched by remember(site.url) { mutableStateOf(false) }
+    var catOptions by remember(site.url) { mutableStateOf<List<Taxon>>(emptyList()) }
+    var tagOptions by remember(site.url) { mutableStateOf<List<Taxon>>(emptyList()) }
+    var showCatPicker by remember { mutableStateOf(false) }
+    var showTagPicker by remember { mutableStateOf(false) }
+    var postTotal by remember(site.url) { mutableIntStateOf(0) }
+    var postPage by remember(site.url) { mutableIntStateOf(1) }
+    var loadingMore by remember(site.url) { mutableStateOf(false) }
+    var refreshing by remember(site.url) { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val filtering = query.isNotBlank() || phaseFilter != 0 ||
+        catFilter != null || tagFilter != null
+    LaunchedEffect(site.url) {
+        catOptions = try { HaloApi.categories(site.url, cookie) }
+            catch (e: Exception) { emptyList() }
+        tagOptions = try { HaloApi.tags(site.url, cookie) }
+            catch (e: Exception) { emptyList() }
+    }
     // Only unpublished new-post drafts get a list entry. Local copies of
     // existing articles live in that article's history versions instead,
     // so the list shows server posts without duplicate draft cards.
@@ -1262,9 +1365,37 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                     ?.let { p.copy(excerpt = it) } ?: p },
             optimistic)
     }
-    suspend fun fetchAndApply() {
-        posts = visiblePosts(HaloApi.posts(site.url, cookie, 1, 50).second)
+    suspend fun fetchAndApply(loadPage: Int = 1, append: Boolean = false) {
+        val (total, fetched) = HaloApi.posts(site.url, cookie, loadPage, 20,
+            keyword = query.trim(),
+            published = when (phaseFilter) { 1 -> true; 2 -> false; else -> null },
+            category = catFilter?.name, tag = tagFilter?.name)
+        postTotal = total; postPage = loadPage
+        posts = if (append) {
+            val merged = ((posts ?: emptyList()) + fetched).distinctBy { it.name }
+            visiblePosts(merged)
+        } else visiblePosts(fetched)
         drafts = unpublishedDrafts()
+    }
+    fun loadMorePosts() {
+        if (loadingMore || (posts?.size ?: 0) >= postTotal) return
+        loadingMore = true
+        PublishCenter.launch(site.url) {
+            try { fetchAndApply(postPage + 1, append = true) }
+            catch (e: CancellationException) { throw e }
+            catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
+            catch (e: Exception) { error = HaloApi.friendlyError(e) }
+            loadingMore = false
+        }
+    }
+    // Search/filter changes reload from page 1 (debounced for typing).
+    LaunchedEffect(query, phaseFilter, catFilter, tagFilter) {
+        if (!filterTouched) return@LaunchedEffect
+        kotlinx.coroutines.delay(400)
+        try { fetchAndApply(); error = null }
+        catch (e: CancellationException) { throw e }
+        catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
+        catch (e: Exception) { error = HaloApi.friendlyError(e) }
     }
     fun reload() {
         // App-scoped: a list reload must not die (or surface a raw
@@ -1330,8 +1461,10 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
     LaunchedEffect(site.url, refreshKey) {
         drafts = unpublishedDrafts()
         try {
-            var fetched = HaloApi.posts(site.url, cookie, 1, 50).second
-            posts = visiblePosts(fetched)
+            val (fetchedTotal, fetchedList) = HaloApi.posts(site.url, cookie, 1, 50)
+            var fetched = fetchedList
+            postTotal = fetchedTotal; postPage = 1
+            posts = visiblePosts(fetched.take(20))
             store.migrateTitleMatchedDrafts(site.url, fetched.map { it.name to it.title })
             drafts = unpublishedDrafts()
             // Auto-sync on entering the list (老大定版): local drafts
@@ -1402,8 +1535,9 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                         PublishCenter.notifyPostChanged(site.url, post.name,
                             PublishCenter.PostChangeKind.Synced, post.title, post.slug)
                     }
-                    fetched = HaloApi.posts(site.url, cookie, 1, 50).second
-                    posts = visiblePosts(fetched)
+                    val (t2, f2) = HaloApi.posts(site.url, cookie, 1, 50)
+                    fetched = f2; postTotal = t2; postPage = 1
+                    posts = visiblePosts(fetched.take(20))
                     drafts = unpublishedDrafts()
                 } catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
                 catch (e: Exception) {
@@ -1414,19 +1548,48 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
         catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
         catch (e: Exception) { error = HaloApi.friendlyError(e) }
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { LargeTitle("文章") }
-                // Glass write button is hoisted to the App overlay (functional
-                // layer, outside the recorded backdrop): drawBackdrop inside
-                // layerBackdrop content samples itself and crashes.
-                Spacer(Modifier.size(60.dp))
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { LargeTitle("文章") }
+            // Glass write button is hoisted to the App overlay (functional
+            // layer, outside the recorded backdrop): drawBackdrop inside
+            // layerBackdrop content samples itself and crashes.
+            Spacer(Modifier.size(60.dp))
+        }
+        AppleSearchField(query, { query = it; filterTouched = true }, "搜索文章",
+            Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+        AppleSegmented(listOf("全部", "已发布", "草稿"), phaseFilter,
+            { phaseFilter = it; filterTouched = true },
+            Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChipButton(catFilter?.let { "分类 · ${it.displayName}" } ?: "分类",
+                catFilter != null) { showCatPicker = true }
+            FilterChipButton(tagFilter?.let { "标签 · ${it.displayName}" } ?: "标签",
+                tagFilter != null) { showTagPicker = true }
+            if (filtering) FilterChipButton("清除筛选", false) {
+                query = ""; phaseFilter = 0; catFilter = null; tagFilter = null
+                filterTouched = true
             }
         }
+        PullToRefreshBox(isRefreshing = refreshing,
+            onRefresh = {
+                refreshing = true
+                PublishCenter.launch(site.url) {
+                    try { fetchAndApply(); error = null }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: AuthExpiredException) {
+                        onAuthExpired(e.siteUrl ?: site.url)
+                    } catch (e: Exception) { error = HaloApi.friendlyError(e) }
+                    refreshing = false
+                }
+            }, modifier = Modifier.fillMaxSize()) {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 104.dp)) {
         // Unpublished new-post drafts only (same card style, orange
         // 未发布草稿 badge, tap to continue, trash to delete).
-        items(drafts) { draft ->
+        items(if (filtering) emptyList() else drafts) { draft ->
             Column(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth()
                 .clip(RoundedCornerShape(20.dp))
                 .background(MaterialTheme.colorScheme.surface)
@@ -1473,12 +1636,49 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                         Spacer(Modifier.height(12.dp))
                     }
                 }
-                posts!!.isEmpty() && drafts.isEmpty() -> Text("还没有文章，点右上角写文章开始第一篇。",
+                posts!!.isEmpty() && (drafts.isEmpty() || filtering) -> Text(
+                    if (filtering) "没有符合条件的文章，换个关键词或清除筛选试试。"
+                    else "还没有文章，点右上角写文章开始第一篇。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 20.dp))
             }
         }
         items(posts ?: emptyList()) { post -> PostRow(post, onLongPress = { anchor -> menuAnchor = anchor; menuPost = post }) { onOpenPost(post) } }
+        if ((posts?.size ?: 0) < postTotal) item {
+            Box(Modifier.fillMaxWidth().padding(16.dp),
+                contentAlignment = Alignment.Center) {
+                if (loadingMore) CircularProgressIndicator(Modifier.size(24.dp))
+                else TextButton(onClick = { loadMorePosts() }) {
+                    Text("加载更多（${posts!!.size} / $postTotal）")
+                }
+            }
+        }
+        }
+        }
+    }
+    LoadMoreTrigger(listState,
+        enabled = !loadingMore && (posts?.size ?: 0) < postTotal) { loadMorePosts() }
+    if (showCatPicker) {
+        PickerSheet("按分类筛选", glassLevel,
+            options = listOf("" to "全部分类") +
+                catOptions.map { it.name to it.displayName },
+            selected = catFilter?.name ?: "",
+            onDismiss = { showCatPicker = false }) { value ->
+            showCatPicker = false
+            catFilter = catOptions.firstOrNull { it.name == value }
+            filterTouched = true
+        }
+    }
+    if (showTagPicker) {
+        PickerSheet("按标签筛选", glassLevel,
+            options = listOf("" to "全部标签") +
+                tagOptions.map { it.name to it.displayName },
+            selected = tagFilter?.name ?: "",
+            onDismiss = { showTagPicker = false }) { value ->
+            showTagPicker = false
+            tagFilter = tagOptions.firstOrNull { it.name == value }
+            filterTouched = true
+        }
     }
     // iOS-style context menu (apple-design context-menus): the long-pressed
     // card lifts above a dimmed/blurred backdrop, menu is a grouped
@@ -1647,169 +1847,12 @@ fun Placeholder(title: String, hint: String, icon: ImageVector) {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-/** 附件 Tab (老大: 上传图片与附件联动): real attachment list with
- *  group （文件夹） filter, rename, refresh on becoming active so a
- *  just-uploaded image shows up immediately. */
-fun AttachmentsScreen(site: Site, cookie: String, active: Boolean,
-                      glassLevel: Int = 1,
-                      onAuthExpired: (String?) -> Unit = {}) {
-    var items by remember(site.url) { mutableStateOf<List<AttachmentItem>>(emptyList()) }
-    var groups by remember(site.url) { mutableStateOf<List<AttachmentGroup>>(emptyList()) }
-    var filterGroup by remember(site.url) { mutableStateOf<String?>(null) }
-    var loading by remember(site.url) { mutableStateOf(true) }
-    var error by remember(site.url) { mutableStateOf<String?>(null) }
-    var renameTarget by remember { mutableStateOf<AttachmentItem?>(null) }
-    var renameText by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-    fun reload() {
-        scope.launch {
-            try {
-                groups = HaloApi.attachmentGroups(site.url, cookie)
-                items = HaloApi.listAttachments(site.url, cookie)
-                error = null
-            } catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
-            catch (e: Exception) { error = HaloApi.friendlyError(e) }
-            loading = false
-        }
-    }
-    LaunchedEffect(site.url, active) { if (active) reload() }
-    val shown = if (filterGroup == null) items
-        else items.filter { it.groupName == filterGroup }
-    Column(Modifier.fillMaxSize()) {
-        LargeTitle("附件")
-        if (groups.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val chips = listOf<AttachmentGroup?>(null) + groups
-                chips.forEach { g ->
-                    val selected = filterGroup == g?.name
-                    Box(Modifier.clip(CircleShape)
-                        .background(if (selected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.surface)
-                        .clickable { filterGroup = g?.name }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)) {
-                        Text(g?.displayName ?: "全部", fontSize = 14.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) MaterialTheme.colorScheme.onPrimary
-                                else MaterialTheme.colorScheme.onSurface)
-                    }
-                }
-            }
-        }
-        when {
-            loading && items.isEmpty() -> Column(Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center) {
-                CircularProgressIndicator()
-            }
-            error != null && items.isEmpty() -> Column(Modifier.fillMaxSize()
-                .padding(40.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center) {
-                Text(error!!, color = MaterialTheme.colorScheme.error, fontSize = 15.sp)
-                Spacer(Modifier.height(16.dp))
-                Button(onClick = { loading = true; reload() },
-                    shape = RoundedCornerShape(14.dp)) { Text("重试") }
-            }
-            shown.isEmpty() -> Column(Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center) {
-                Icon(Icons.Outlined.FolderOpen, null, Modifier.size(52.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(14.dp))
-                Text("暂无附件，在编辑器里上传图片后会出现在这里",
-                    fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 40.dp))
-            }
-            else -> LazyColumn(Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
-                    top = 8.dp, bottom = 104.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(shown, key = { it.name }) { item ->
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .combinedClickable(onClick = {},
-                            onLongClick = {
-                                renameTarget = item
-                                renameText = item.displayName
-                            })
-                        .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        if (item.mediaType.startsWith("image") &&
-                            item.permalink.isNotBlank()) {
-                            Box(Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant)) {
-                                PreviewImage(item.permalink, Modifier.fillMaxSize())
-                            }
-                        } else {
-                            Box(Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                                contentAlignment = Alignment.Center) {
-                                Icon(Icons.Outlined.InsertDriveFile, null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(item.displayName.ifBlank { item.name },
-                                fontSize = 16.sp, fontWeight = FontWeight.Medium,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(3.dp))
-                            val groupLabel = groups.firstOrNull {
-                                it.name == item.groupName }?.displayName
-                            Text(listOfNotNull(groupLabel,
-                                if (item.size > 0) "%.1f KB".format(item.size / 1024.0)
-                                else null).joinToString(" · "),
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        IconButton(onClick = {
-                            renameTarget = item; renameText = item.displayName
-                        }) {
-                            Icon(Icons.Outlined.Edit, "改名", Modifier.size(20.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (renameTarget != null) {
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text("附件改名") },
-            text = {
-                OutlinedTextField(renameText, { renameText = it }, singleLine = true,
-                    label = { Text("名称") }, shape = RoundedCornerShape(12.dp))
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val target = renameTarget!!; val name = renameText.trim()
-                    renameTarget = null
-                    if (name.isNotBlank()) scope.launch {
-                        try {
-                            HaloApi.renameAttachment(site.url, cookie, target.name, name)
-                            reload()
-                        } catch (e: AuthExpiredException) {
-                            onAuthExpired(e.siteUrl ?: site.url)
-                        } catch (e: Exception) { error = HaloApi.friendlyError(e) }
-                    }
-                }) { Text("保存") }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text("取消") }
-            },
-            shape = RoundedCornerShape(24.dp))
-    }
-}
-
 @Composable
 fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int,
     onGlassLevel: (Int) -> Unit, onLogout: () -> Unit, onSwitchSite: () -> Unit,
     dashboardSection: String = "recent",
-    onDashboardSection: (String) -> Unit = {}) {
+    onDashboardSection: (String) -> Unit = {},
+    onOpenPages: () -> Unit = {}, onOpenTaxonomy: () -> Unit = {}) {
     var fingerprint by remember { mutableStateOf(store.fingerprintEnabled) }
     var diagOn by remember { mutableStateOf(store.diagEnabled) }
     var autoRelogin by remember { mutableStateOf(store.autoReloginEnabled) }
@@ -1889,6 +1932,15 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
                         Text("${site.username} · ${site.url.removePrefix("https://")}", fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("内容管理", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                    SettingRow(Icons.Outlined.Description, "页面管理", onOpenPages)
+                    HorizontalDivider(Modifier.padding(start = 52.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingRow(Icons.Outlined.LocalOffer, "分类标签", onOpenTaxonomy)
                 }
                 Spacer(Modifier.height(24.dp))
                 Text("安全", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2023,7 +2075,7 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
                     SettingRow(Icons.Outlined.Logout, "退出登录", onLogout, destructive = true)
                 }
                 Spacer(Modifier.height(24.dp))
-                Text("页面、分类标签、主题设置、插件与系统设置将在里程碑 3-4 上线。",
+                Text("主题设置、插件与系统设置将在里程碑 4 上线。",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
