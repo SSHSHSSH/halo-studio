@@ -1680,7 +1680,7 @@ private fun ChipFlow(items: List<Taxon>, selected: Set<String>, onToggle: (Taxon
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun EditorToolbar(
+fun EditorToolbar(
     mode: EditorMode, richState: RichTextState,
     onMarkdownWrap: (String, String) -> Unit,
     onMarkdownLinePrefix: (String) -> Unit,
@@ -1815,7 +1815,7 @@ private fun ToolDivider() {
 }
 
 // ---- Markdown text helpers ----
-private fun wrapSelection(value: TextFieldValue, before: String, after: String): TextFieldValue {
+fun wrapSelection(value: TextFieldValue, before: String, after: String): TextFieldValue {
     val sel = value.selection
     val selected = value.text.substring(sel.start, sel.end)
     // Toggle off when already wrapped (inside or outside the selection),
@@ -1841,7 +1841,7 @@ private fun wrapSelection(value: TextFieldValue, before: String, after: String):
     return TextFieldValue(newText, TextRange(cursor))
 }
 
-private fun prefixLine(value: TextFieldValue, prefix: String): TextFieldValue {
+fun prefixLine(value: TextFieldValue, prefix: String): TextFieldValue {
     val start = value.selection.start
     val lineStart = value.text.lastIndexOf('\n', (start - 1).coerceAtLeast(0)) + 1
     val lineEnd = value.text.indexOf('\n', lineStart).let {
@@ -1858,7 +1858,7 @@ private fun prefixLine(value: TextFieldValue, prefix: String): TextFieldValue {
         TextRange((start + delta).coerceAtLeast(lineStart)))
 }
 
-private fun insertAtCursor(value: TextFieldValue, text: String): TextFieldValue {
+fun insertAtCursor(value: TextFieldValue, text: String): TextFieldValue {
     val sel = value.selection
     val newText = value.text.replaceRange(sel.start, sel.end, text)
     return TextFieldValue(newText, TextRange(sel.start + text.length))

@@ -48,6 +48,35 @@ data class AttachmentItem(val name: String, val displayName: String,
     val permalink: String, val mediaType: String, val size: Long,
     val groupName: String)
 
+data class CommentItem(
+    val name: String, val author: String, val avatar: String, val text: String,
+    val approved: Boolean, val creationTime: String, val subjectTitle: String,
+    val replyCount: Int, val pendingReplyCount: Int
+)
+
+data class ReplyItem(
+    val name: String, val author: String, val avatar: String, val text: String,
+    val approved: Boolean, val creationTime: String
+)
+
+data class CategoryNode(
+    val name: String, val displayName: String, val slug: String,
+    val depth: Int, val parentName: String?
+)
+
+data class PageItem(
+    val name: String, val title: String, val slug: String, val phase: String,
+    val publishTime: String, val excerpt: String,
+    val visible: String = "PUBLIC", val deleted: Boolean = false,
+    val hasUnpublishedChanges: Boolean = false
+)
+
+data class PageDetail(
+    val name: String, val title: String, val slug: String, val phase: String,
+    val raw: String, val content: String, val rawType: String,
+    val pageJson: JSONObject?, val settings: PostSettings = PostSettings()
+)
+
 data class Overview(val posts: Int, val comments: Int, val attachments: Int, val visits: Int, val recent: List<PostItem>)
 
 open class ApiException(message: String, val code: Int = 0) : Exception(message)
@@ -444,11 +473,24 @@ object HaloApi {
         }
     }
 
-    suspend fun posts(base: String, cookie: String, page: Int = 1, size: Int = 20): Pair<Int, List<PostItem>> =
-        withContext(Dispatchers.IO) {
-            val json = getJson("$base/apis/api.console.halo.run/v1alpha1/posts?page=$page&size=$size", cookie)
-            json.optInt("total") to parsePosts(json)
-        }
+    /** Post list; filters mirror the Halo console (keyword search,
+     *  published labelSelector, spec.categories/spec.tags fieldSelector). */
+    suspend fun posts(base: String, cookie: String, page: Int = 1, size: Int = 20,
+                      keyword: String = "", published: Boolean? = null,
+                      category: String? = null, tag: String? = null):
+            Pair<Int, List<PostItem>> = withContext(Dispatchers.IO) {
+        val q = StringBuilder(
+            "$base/apis/api.console.halo.run/v1alpha1/posts?page=$page&size=$size")
+        if (keyword.isNotBlank()) q.append("&keyword=").append(URLEncoder.encode(keyword, "UTF-8"))
+        if (published != null) q.append("&labelSelector=").append(
+            URLEncoder.encode("content.halo.run/published=$published", "UTF-8"))
+        if (!category.isNullOrBlank()) q.append("&fieldSelector=").append(
+            URLEncoder.encode("spec.categories=$category", "UTF-8"))
+        if (!tag.isNullOrBlank()) q.append("&fieldSelector=").append(
+            URLEncoder.encode("spec.tags=$tag", "UTF-8"))
+        val json = getJson(q.toString(), cookie)
+        json.optInt("total") to parsePosts(json)
+    }
 
     private fun totalOf(url: String, cookie: String): Int =
         try { getJson(url, cookie).optInt("total") }
@@ -1025,6 +1067,488 @@ object HaloApi {
             requestJson("PUT", url, cookie, o)
         }
     }
+
+    // ---- Milestone 3 APIs (v0.3.0) ----
+    // Endpoints verified against halo-dev/halo source (ui/packages/
+    // api-client generated clients + console UI usage, 2026-12-28):
+    // comments console list/reply, extension PATCH/DELETE for approve/
+    // delete (console does exactly this), singlepages console CRUD +
+    // publish, extension PATCH spec.deleted for page delete, category
+    // position endpoint for hierarchy, storage extension for groups/
+    // attachments. No local Halo instance was available this round, so
+    // these are source-verified, not live-verified; diag log records
+    // every call (method/path/status) for on-device diagnosis.
+    private fun enc(v: String): String = URLEncoder.encode(v, "UTF-8")
+
+    /** JSON Patch (application/json-patch+json), as the Halo console
+     *  uses for approve/delete flags on extension resources. */
+    private fun patchJson(url: String, cookie: String, ops: JSONArray): JSONObject {
+        var lastError: Exception? = null
+        var recovered = false
+        repeat(3) { attempt ->
+            try {
+                val builder = reqBuilder(url, cookie)
+                xsrf(cookie)?.let { builder.header("X-XSRF-TOKEN", it) }
+                builder.method("PATCH", ops.toString()
+                    .toRequestBody("application/json-patch+json".toMediaType()))
+                val c = exec(builder.build())
+                checkAuth(c, url)
+                if (c.code !in 200..299) {
+                    val detail = try { JSONObject(c.body).optString("detail") }
+                        catch (e: Exception) { "" }
+                    throw ApiException(
+                        if (detail.isBlank()) "请求失败（${c.code}）"
+                        else "服务器拒绝了这次操作：${translateServerDetail(detail)}", c.code)
+                }
+                return if (c.body.isBlank()) JSONObject() else JSONObject(c.body)
+            } catch (e: AuthExpiredException) {
+                if (!recovered && recoverSession(originOf(url))) recovered = true else throw e
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < 2) Thread.sleep(600L * (attempt + 1))
+            }
+        }
+        throw ApiException(friendlyError(lastError ?: IOException("network")))
+    }
+
+    private fun patchOp(path: String, value: Any): JSONObject =
+        JSONObject().put("op", "add").put("path", path).put("value", value)
+
+    private fun stripHtml(html: String): String = html
+        .replace(Regex("(?is)<br\\s*/?>"), "\n")
+        .replace(Regex("(?is)</p>"), "\n")
+        .replace(Regex("(?s)<[^>]+>"), "")
+        .replace("&nbsp;", " ").replace("&amp;", "&")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .trim()
+
+    // ---- Comments ----
+    suspend fun comments(base: String, cookie: String, page: Int = 1, size: Int = 20,
+                         approved: Boolean? = null): Pair<Int, List<CommentItem>> =
+        withContext(Dispatchers.IO) {
+            val q = StringBuilder("$base/apis/api.console.halo.run/v1alpha1/comments?page=$page&size=$size")
+            if (approved != null) q.append("&approved=$approved")
+            val json = getJson(q.toString(), cookie)
+            val items = json.optJSONArray("items") ?: JSONArray()
+            val list = (0 until items.length()).mapNotNull { i ->
+                val o = items.optJSONObject(i) ?: return@mapNotNull null
+                val comment = o.optJSONObject("comment") ?: o
+                val spec = comment.optJSONObject("spec") ?: JSONObject()
+                val owner = o.optJSONObject("owner") ?: JSONObject()
+                val subject = o.optJSONObject("subject")
+                val subjectTitle = subject?.optJSONObject("spec")?.optString("title") ?: ""
+                CommentItem(
+                    name = comment.optJSONObject("metadata")?.optString("name") ?: "",
+                    author = owner.optString("displayName")
+                        .ifBlank { spec.optJSONObject("owner")?.optString("displayName") ?: "" }
+                        .ifBlank { "访客" },
+                    avatar = owner.optString("avatar"),
+                    text = stripHtml(spec.optString("content")
+                        .ifBlank { spec.optString("raw") }),
+                    approved = spec.optBoolean("approved"),
+                    creationTime = spec.optString("creationTime"),
+                    subjectTitle = subjectTitle,
+                    replyCount = comment.optJSONObject("status")?.optInt("replyCount") ?: 0,
+                    pendingReplyCount = comment.optJSONObject("status")
+                        ?.optInt("pendingReplyCount") ?: 0
+                )
+            }.filter { it.name.isNotBlank() }
+            json.optInt("total") to list
+        }
+
+    suspend fun approveComment(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            val now = java.time.Instant.now().toString()
+            patchJson("$base/apis/content.halo.run/v1alpha1/comments/$name", cookie,
+                JSONArray().put(patchOp("/spec/approved", true))
+                    .put(patchOp("/spec/approvedTime", now)))
+            diag("comment approve $name")
+        }
+    }
+
+    suspend fun deleteComment(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            try {
+                requestJson("DELETE",
+                    "$base/apis/content.halo.run/v1alpha1/comments/$name", cookie, null)
+            } catch (e: ApiException) { if (e.code != 404) throw e }
+            diag("comment delete $name")
+        }
+    }
+
+    /** Admin reply via console endpoint; server auto-approves the
+     *  comment and the reply (halo ReplyServiceImpl). */
+    suspend fun replyToComment(base: String, cookie: String, name: String, text: String) {
+        withContext(Dispatchers.IO) {
+            val html = "<p>" + text.trim()
+                .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\n", "<br>") + "</p>"
+            val body = JSONObject().put("raw", text.trim()).put("content", html)
+                .put("allowNotification", true)
+            requestJson("POST",
+                "$base/apis/api.console.halo.run/v1alpha1/comments/$name/reply", cookie, body)
+            diag("comment reply $name")
+        }
+    }
+
+    suspend fun commentReplies(base: String, cookie: String,
+                               commentName: String): List<ReplyItem> =
+        withContext(Dispatchers.IO) {
+            // Console UI lists replies with the commentName query param.
+            val json = getJson("$base/apis/api.console.halo.run/v1alpha1/replies" +
+                "?page=1&size=100&commentName=" + enc(commentName), cookie)
+            val items = json.optJSONArray("items") ?: JSONArray()
+            (0 until items.length()).mapNotNull { i ->
+                val o = items.optJSONObject(i) ?: return@mapNotNull null
+                val reply = o.optJSONObject("reply") ?: o
+                val spec = reply.optJSONObject("spec") ?: JSONObject()
+                val owner = o.optJSONObject("owner") ?: JSONObject()
+                ReplyItem(
+                    name = reply.optJSONObject("metadata")?.optString("name") ?: "",
+                    author = owner.optString("displayName")
+                        .ifBlank { spec.optJSONObject("owner")?.optString("displayName") ?: "" }
+                        .ifBlank { "访客" },
+                    avatar = owner.optString("avatar"),
+                    text = stripHtml(spec.optString("content")
+                        .ifBlank { spec.optString("raw") }),
+                    approved = spec.optBoolean("approved"),
+                    creationTime = spec.optString("creationTime")
+                )
+            }.filter { it.name.isNotBlank() }
+        }
+
+    suspend fun approveReply(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            val now = java.time.Instant.now().toString()
+            patchJson("$base/apis/content.halo.run/v1alpha1/replies/$name", cookie,
+                JSONArray().put(patchOp("/spec/approved", true))
+                    .put(patchOp("/spec/approvedTime", now)))
+            diag("reply approve $name")
+        }
+    }
+
+    suspend fun deleteReply(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            try {
+                requestJson("DELETE",
+                    "$base/apis/content.halo.run/v1alpha1/replies/$name", cookie, null)
+            } catch (e: ApiException) { if (e.code != 404) throw e }
+            diag("reply delete $name")
+        }
+    }
+
+    // ---- Attachments (full management) ----
+    private fun parseAttachment(base: String, o: JSONObject): AttachmentItem {
+        val spec = o.optJSONObject("spec") ?: JSONObject()
+        val permalink = o.optJSONObject("status")?.optString("permalink") ?: ""
+        return AttachmentItem(
+            o.optJSONObject("metadata")?.optString("name") ?: "",
+            spec.optString("displayName"),
+            if (permalink.startsWith("http") || permalink.isBlank()) permalink
+            else base + permalink,
+            spec.optString("mediaType"), spec.optLong("size"),
+            spec.optString("groupName"))
+    }
+
+    suspend fun attachmentsPage(base: String, cookie: String, page: Int = 1,
+                                size: Int = 30, groupName: String? = null):
+            Pair<Int, List<AttachmentItem>> = withContext(Dispatchers.IO) {
+        val q = StringBuilder("$base/apis/storage.halo.run/v1alpha1/attachments" +
+            "?page=$page&size=$size&sort=metadata.creationTimestamp,desc")
+        if (groupName != null)
+            q.append("&fieldSelector=").append(enc("spec.groupName=$groupName"))
+        val json = getJson(q.toString(), cookie)
+        val items = json.optJSONArray("items") ?: JSONArray()
+        json.optInt("total") to (0 until items.length()).mapNotNull { i ->
+            items.optJSONObject(i)?.let { parseAttachment(base, it) }
+        }.filter { it.name.isNotBlank() }
+    }
+
+    suspend fun deleteAttachment(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            try {
+                requestJson("DELETE",
+                    "$base/apis/storage.halo.run/v1alpha1/attachments/$name", cookie, null)
+            } catch (e: ApiException) { if (e.code != 404) throw e }
+            diag("attachment delete $name")
+        }
+    }
+
+    /** Move an attachment to another folder (groupName "" = 未分组). */
+    suspend fun moveAttachment(base: String, cookie: String, name: String,
+                               groupName: String) {
+        withContext(Dispatchers.IO) {
+            val url = "$base/apis/storage.halo.run/v1alpha1/attachments/$name"
+            val o = getJson(url, cookie)
+            o.optJSONObject("spec")?.put("groupName", groupName)
+            requestJson("PUT", url, cookie, o)
+            diag("attachment move $name -> ${groupName.ifBlank { "未分组" }}")
+        }
+    }
+
+    suspend fun renameAttachmentGroup(base: String, cookie: String, name: String,
+                                      displayName: String) {
+        withContext(Dispatchers.IO) {
+            val url = "$base/apis/storage.halo.run/v1alpha1/groups/$name"
+            val o = getJson(url, cookie)
+            o.optJSONObject("spec")?.put("displayName", displayName)
+            requestJson("PUT", url, cookie, o)
+            diag("attachment group rename $name")
+        }
+    }
+
+    suspend fun deleteAttachmentGroup(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            try {
+                requestJson("DELETE",
+                    "$base/apis/storage.halo.run/v1alpha1/groups/$name", cookie, null)
+            } catch (e: ApiException) { if (e.code != 404) throw e }
+            diag("attachment group delete $name")
+        }
+    }
+
+    // ---- Categories & tags (full management) ----
+    /** Category tree with hierarchy depth + parent, for management UI. */
+    suspend fun categoryTree(base: String, cookie: String): List<CategoryNode> =
+        withContext(Dispatchers.IO) {
+            val out = mutableListOf<CategoryNode>()
+            fun walk(nodes: JSONArray, depth: Int, parent: String?) {
+                for (i in 0 until nodes.length()) {
+                    val node = nodes.optJSONObject(i) ?: continue
+                    val cat = node.optJSONObject("category") ?: node
+                    val name = cat.optJSONObject("metadata")?.optString("name") ?: ""
+                    val spec = cat.optJSONObject("spec") ?: JSONObject()
+                    if (name.isNotBlank()) out += CategoryNode(
+                        name, spec.optString("displayName").ifBlank { name },
+                        spec.optString("slug"), depth, parent)
+                    node.optJSONArray("children")?.let { walk(it, depth + 1, name) }
+                }
+            }
+            walk(getJsonArray(
+                "$base/apis/api.console.halo.run/v1alpha1/categories/-/tree", cookie),
+                0, null)
+            out
+        }
+
+    suspend fun renameCategory(base: String, cookie: String, name: String,
+                               displayName: String) {
+        withContext(Dispatchers.IO) {
+            val url = "$base/apis/content.halo.run/v1alpha1/categories/$name"
+            val o = getJson(url, cookie)
+            o.optJSONObject("spec")?.put("displayName", displayName)
+            requestJson("PUT", url, cookie, o)
+            diag("category rename $name")
+        }
+    }
+
+    suspend fun deleteCategory(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            try {
+                requestJson("DELETE",
+                    "$base/apis/content.halo.run/v1alpha1/categories/$name", cookie, null)
+            } catch (e: ApiException) { if (e.code != 404) throw e }
+            diag("category delete $name")
+        }
+    }
+
+    /** Set a category's parent (null/blank = top level) via the console
+     *  position endpoint the Halo UI uses for drag-and-drop hierarchy. */
+    suspend fun setCategoryParent(base: String, cookie: String, name: String,
+                                  parentName: String?) {
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+            if (!parentName.isNullOrBlank()) body.put("parentName", parentName)
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/categories/$name/position",
+                cookie, body)
+            diag("category parent $name -> ${parentName ?: "顶级"}")
+        }
+    }
+
+    suspend fun renameTag(base: String, cookie: String, name: String,
+                          displayName: String) {
+        withContext(Dispatchers.IO) {
+            val url = "$base/apis/content.halo.run/v1alpha1/tags/$name"
+            val o = getJson(url, cookie)
+            o.optJSONObject("spec")?.put("displayName", displayName)
+            requestJson("PUT", url, cookie, o)
+            diag("tag rename $name")
+        }
+    }
+
+    suspend fun deleteTag(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            try {
+                requestJson("DELETE",
+                    "$base/apis/content.halo.run/v1alpha1/tags/$name", cookie, null)
+            } catch (e: ApiException) { if (e.code != 404) throw e }
+            diag("tag delete $name")
+        }
+    }
+
+    // ---- Single pages ----
+    suspend fun singlePages(base: String, cookie: String, page: Int = 1,
+                            size: Int = 30, keyword: String = ""):
+            Pair<Int, List<PageItem>> = withContext(Dispatchers.IO) {
+        val q = StringBuilder("$base/apis/api.console.halo.run/v1alpha1/singlepages" +
+            "?page=$page&size=$size&labelSelector=" +
+            enc("content.halo.run/deleted=false"))
+        if (keyword.isNotBlank()) q.append("&keyword=").append(enc(keyword))
+        val json = getJson(q.toString(), cookie)
+        val items = json.optJSONArray("items") ?: JSONArray()
+        val list = (0 until items.length()).mapNotNull { i ->
+            val o = items.optJSONObject(i) ?: return@mapNotNull null
+            val pg = o.optJSONObject("page") ?: o
+            val spec = pg.optJSONObject("spec") ?: JSONObject()
+            val status = pg.optJSONObject("status") ?: JSONObject()
+            PageItem(
+                name = pg.optJSONObject("metadata")?.optString("name") ?: "",
+                title = spec.optString("title").ifBlank { "无标题" },
+                slug = spec.optString("slug"),
+                phase = status.optString("phase",
+                    if (spec.optBoolean("publish")) "PUBLISHED" else "DRAFT"),
+                publishTime = spec.optString("publishTime").take(10),
+                excerpt = status.optString("excerpt"),
+                visible = spec.optString("visible", "PUBLIC").ifBlank { "PUBLIC" },
+                deleted = spec.optBoolean("deleted"),
+                hasUnpublishedChanges = spec.optString("releaseSnapshot").isNotBlank() &&
+                    spec.optString("headSnapshot") != spec.optString("releaseSnapshot")
+            )
+        }.filter { it.name.isNotBlank() && !it.deleted }
+        json.optInt("total") to list
+    }
+
+    suspend fun singlePageDetail(base: String, cookie: String, item: PageItem): PageDetail =
+        withContext(Dispatchers.IO) {
+            val pageJson = getJson(
+                "$base/apis/content.halo.run/v1alpha1/singlepages/${item.name}", cookie)
+            val head = getJson("$base/apis/api.console.halo.run/v1alpha1/singlepages/" +
+                "${item.name}/head-content", cookie)
+            val contentObj = head.optJSONObject("content") ?: head
+            val spec = pageJson.optJSONObject("spec")
+            PageDetail(
+                name = item.name,
+                title = spec?.optString("title")?.ifBlank { null } ?: item.title,
+                slug = spec?.optString("slug")?.ifBlank { null } ?: item.slug,
+                phase = pageJson.optJSONObject("status")?.optString("phase")
+                    ?.ifBlank { null } ?: item.phase,
+                raw = contentObj.optString("raw"),
+                content = contentObj.optString("content"),
+                rawType = contentObj.optString("rawType", "html"),
+                pageJson = pageJson,
+                settings = PostSettings.fromPostJson(pageJson)
+            )
+        }
+
+    private fun pagePayload(detail: PageDetail?, title: String, slug: String,
+                            raw: String, content: String, rawType: String,
+                            settings: PostSettings): JSONObject {
+        val page = detail?.pageJson?.let { JSONObject(it.toString()) } ?: JSONObject()
+            .put("apiVersion", "content.halo.run/v1alpha1")
+            .put("kind", "SinglePage")
+            .put("metadata", JSONObject().put("name", "").put("generateName", "page-"))
+            .put("spec", JSONObject())
+        val spec = page.optJSONObject("spec") ?: JSONObject().also { page.put("spec", it) }
+        if (title.isNotBlank() || spec.optString("title").isBlank()) spec.put("title", title)
+        if (slug.isNotBlank() || spec.optString("slug").isBlank()) spec.put("slug", slug)
+        spec.put("deleted", false)
+        if (!spec.has("template")) spec.put("template", "")
+        if (!spec.has("publish")) spec.put("publish", false)
+        if (!spec.has("pinned")) spec.put("pinned", false)
+        if (!spec.has("priority")) spec.put("priority", 0)
+        if (!spec.has("htmlMetas")) spec.put("htmlMetas", JSONArray())
+        spec.put("cover", settings.cover)
+        spec.put("pinned", settings.pinned)
+        spec.put("allowComment", settings.allowComment)
+        spec.put("visible", settings.visible)
+        spec.put("excerpt", JSONObject()
+            .put("autoGenerate", settings.excerptAuto)
+            .put("raw", if (settings.excerptAuto) "" else settings.excerptRaw))
+        return JSONObject().put("page", page)
+            .put("content", JSONObject()
+                .put("raw", raw).put("content", content).put("rawType", rawType))
+    }
+
+    /** Create (detail == null) or update a single page draft. Returns name. */
+    suspend fun saveSinglePage(base: String, cookie: String, detail: PageDetail?,
+                               title: String, slug: String,
+                               raw: String, content: String, rawType: String,
+                               settings: PostSettings = PostSettings()): String =
+        withContext(Dispatchers.IO) {
+            if (detail == null) {
+                val resp = requestJson("POST",
+                    "$base/apis/api.console.halo.run/v1alpha1/singlepages", cookie,
+                    pagePayload(null, title, slug, raw, content, rawType, settings))
+                return@withContext resp.optJSONObject("metadata")?.optString("name")
+                    ?.ifBlank { null } ?: throw ApiException("保存成功但未返回页面标识")
+            }
+            var current: PageDetail = detail
+            var lastError: ApiException? = null
+            repeat(3) { attempt ->
+                try {
+                    val resp = requestJson("PUT",
+                        "$base/apis/api.console.halo.run/v1alpha1/singlepages/${current.name}",
+                        cookie, pagePayload(current, title.ifBlank { current.title },
+                            slug.ifBlank { current.slug }, raw, content, rawType, settings))
+                    return@withContext resp.optJSONObject("metadata")?.optString("name")
+                        ?.ifBlank { current.name } ?: current.name
+                } catch (e: ApiException) {
+                    if (e.code != 409) throw e
+                    lastError = e
+                    if (attempt < 2) {
+                        Thread.sleep(700L * (attempt + 1))
+                        current = singlePageDetail(base, cookie,
+                            PageItem(current.name, current.title, current.slug,
+                                current.phase, "", ""))
+                    }
+                }
+            }
+            throw lastError ?: ApiException("保存失败，内容已保留，点重试")
+        }
+
+    suspend fun publishSinglePage(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/singlepages/$name/publish",
+                cookie, null)
+            // Confirm release caught up with head, like posts.
+            repeat(10) {
+                try {
+                    val spec = getJson(
+                        "$base/apis/content.halo.run/v1alpha1/singlepages/$name", cookie)
+                        .optJSONObject("spec")
+                    val head = spec?.optString("headSnapshot") ?: ""
+                    val release = spec?.optString("releaseSnapshot") ?: ""
+                    if (head.isNotBlank() && head == release) return@withContext
+                } catch (e: AuthExpiredException) { throw e }
+                catch (e: Exception) { /* keep polling */ }
+                Thread.sleep(500)
+            }
+            diag("page publish $name: release 未确认跟上 head")
+        }
+    }
+
+    /** Console has no unpublish endpoint for pages; the UI patches
+     *  spec.publish=false on the extension resource. */
+    suspend fun unpublishSinglePage(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            patchJson("$base/apis/content.halo.run/v1alpha1/singlepages/$name", cookie,
+                JSONArray().put(patchOp("/spec/publish", false)))
+            diag("page unpublish $name")
+        }
+    }
+
+    /** Page delete = recycle bin via spec.deleted=true (console UI way). */
+    suspend fun deleteSinglePage(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            try {
+                patchJson("$base/apis/content.halo.run/v1alpha1/singlepages/$name", cookie,
+                    JSONArray().put(patchOp("/spec/deleted", true)))
+            } catch (e: ApiException) { if (e.code != 404) throw e }
+            diag("page delete(recycle) $name")
+        }
+    }
+
 
     /** Upload an image to Halo attachments; returns its permalink.
      *  真机 404 根因: endpoint group is console.api.storage.halo.run,
