@@ -19,6 +19,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,11 +53,26 @@ import android.os.Build
 import android.view.WindowManager
 import kotlinx.coroutines.CancellationException
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.zIndex
+import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -162,6 +179,15 @@ enum class Tab(val label: String, val icon: ImageVector) {
     More("更多", Icons.Filled.MoreHoriz)
 }
 
+/** In-memory screen cache for instant tab switching (老大: 切换底部
+ *  Tab 要加载一秒, 无感比较好): pages stay composed (keep-alive) and
+ *  show cached data first, then refresh in the background
+ *  (stale-while-revalidate). Cache is per site, memory only. */
+object ScreenCache {
+    val overview = mutableMapOf<String, Overview>()
+    val posts = mutableMapOf<String, List<PostItem>>()
+}
+
 @Composable
 fun App(store: Store, activity: MainActivity) {
     val scope = rememberCoroutineScope()
@@ -177,6 +203,7 @@ fun App(store: Store, activity: MainActivity) {
     var unlocked by remember { mutableStateOf(!(store.fingerprintEnabled && cookie != null)) }
     var tab by remember { mutableStateOf(Tab.Home) }
     var glassLevel by remember { mutableIntStateOf(store.glassLevel) }
+    var dashboardSection by remember { mutableStateOf(store.dashboardSection) }
     var prompting by remember { mutableStateOf(false) }
     var coldStartPromptDone by remember { mutableStateOf(false) }
     var showSwitcher by remember { mutableStateOf(false) }
@@ -191,15 +218,24 @@ fun App(store: Store, activity: MainActivity) {
     // clear only this site's session and go straight back to the login
     // screen, keeping the site card + remembered username so the user
     // just re-enters the password. Never strand them on red home text.
-    fun onAuthExpired() {
-        store.clearSession(site.url)
-        HaloApi.forgetCookie(site.url)
-        editing = null
-        loginNotice = "登录已过期，请重新登录"
-        cookie = null
+    fun onAuthExpired(expiredSiteUrl: String? = null) {
+        // Only the expired site's session is cleared. A background job
+        // for site A expiring must not log the user out of site B.
+        val target = expiredSiteUrl?.trimEnd('/') ?: site.url
+        val match = sites.firstOrNull { it.url.trimEnd('/') == target }
+        store.clearSession(match?.url ?: target)
+        HaloApi.forgetCookie(match?.url ?: target)
+        if (match == null || match.url == site.url) {
+            editing = null
+            loginNotice = "登录已过期，请重新登录"
+            cookie = null
+        } else {
+            notice = "「${match.name}」登录已过期，切过去时需重新登录"
+        }
     }
     val siteState = rememberUpdatedState(site)
     DisposableEffect(store) {
+        HaloApi.diagEnabled = store.diagEnabled
         // Persist every remember-me/session rotation the server sends,
         // otherwise the stale token is later judged cookie theft and
         // the whole session is killed server-side (see Api.kt).
@@ -209,9 +245,16 @@ fun App(store: Store, activity: MainActivity) {
                 if (s.url == siteState.value.url) cookie = merged
             }
         }
-        PublishCenter.onAuthExpired = { onAuthExpired() }
+        PublishCenter.onAuthExpired = { expired -> onAuthExpired(expired) }
+        // Auto re-login credential (only when user enabled it in 设置).
+        HaloApi.credentialProvider = { origin ->
+            if (!store.autoReloginEnabled) null
+            else store.sites().firstOrNull { it.url.trimEnd('/') == origin }
+                ?.let { store.credential(it.url) }
+        }
         onDispose {
             HaloApi.onCookieUpdated = null
+            HaloApi.credentialProvider = null
             PublishCenter.onAuthExpired = null
         }
     }
@@ -236,7 +279,7 @@ fun App(store: Store, activity: MainActivity) {
                 val detail = HaloApi.postDetail(site.url, cookie!!, item)
                 val local = store.drafts(site.url).firstOrNull { it.postName == item.name }
                 editing = detail to local
-            } catch (e: AuthExpiredException) { onAuthExpired() }
+            } catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
             catch (e: Exception) { notice = HaloApi.friendlyError(e) }
         }
     }
@@ -309,47 +352,60 @@ fun App(store: Store, activity: MainActivity) {
                 alpha = 1f - 0.12f * p
                 translationX = size.width * 0.38f * p
             }) {
-            // Page transition: fade + a short directional drift in the
-            // direction of travel (280ms easeOut, no bounce), matching the
-            // sliding capsule. Content stays inside the recorded backdrop
-            // layer, so the glass bar refracts the transitioning page.
-            AnimatedContent(
-                targetState = tab,
-                transitionSpec = {
-                    val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
-                    (fadeIn(tween(280, easing = EaseOutCubic)) +
-                        slideInHorizontally(tween(300, easing = EaseOutCubic)) {
-                            dir * it / 20
-                        }) togetherWith
-                        (fadeOut(tween(180, easing = EaseOutCubic)) +
-                            slideOutHorizontally(tween(220, easing = EaseOutCubic)) {
-                                -dir * it / 24
-                            })
-                },
-                label = "tabPage"
-            ) { currentTab ->
-            when (currentTab) {
+            // Instant tab switching (老大: 无感比较好): every tab page
+            // stays composed and preloaded, switching only flips
+            // visibility (brief 120ms fade, active page on top), data
+            // is cached and refreshed in the background — no page
+            // rebuild, no full-screen spinner on switch.
+            key(site.url) {
+            Box(Modifier.fillMaxSize()) {
+            Tab.entries.forEach { page ->
+                val active = page == tab
+                val pageAlpha by animateFloatAsState(
+                    targetValue = if (active) 1f else 0f,
+                    animationSpec = tween(120, easing = EaseOutCubic),
+                    label = "tabPageAlpha")
+                Box(Modifier.fillMaxSize()
+                    .zIndex(if (active) 1f else 0f)
+                    .graphicsLayer { alpha = pageAlpha }
+                    .background(MaterialTheme.colorScheme.background)
+                    // Consume taps that fall through empty areas so an
+                    // inactive page underneath never receives them.
+                    .clickable(
+                        interactionSource = remember(page) { MutableInteractionSource() },
+                        indication = null) { }
+                ) {
+                when (page) {
                 Tab.Home -> HomeScreen(site, cookie!!, refreshKey,
                     onWrite = { editing = null to null },
                     onOpenPost = { openPost(it) },
-                    onAuthExpired = { onAuthExpired() })
+                    onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                    dashboardSection = dashboardSection,
+                    onQuickTab = { tab = it })
                 Tab.Posts -> PostsScreen(store, site, cookie!!, refreshKey, glassLevel, backdrop,
                     onWrite = { editing = null to null },
                     onOpenPost = { openPost(it) },
                     onOpenDraft = { draft -> editing = null to draft },
-                    onAuthExpired = { onAuthExpired() })
+                    onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) })
                 Tab.Comments -> Placeholder("评论", "评论审核、回复与删除将在里程碑 3 上线", Icons.Outlined.ChatBubbleOutline)
-                Tab.Files -> Placeholder("附件", "附件浏览、上传与删除将在里程碑 3 上线", Icons.Outlined.FolderOpen)
+                Tab.Files -> AttachmentsScreen(site, cookie!!, active, glassLevel,
+                    onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) })
                 Tab.More -> MoreScreen(store, activity, site, glassLevel,
                     onGlassLevel = { glassLevel = it; store.glassLevel = it },
                     onLogout = {
                         // Only the current site's session is cleared; if another
                         // site is still logged in, switch straight to it.
                         store.clearSession(site.url)
+                        HaloApi.forgetCookie(site.url)
                         val next = sites.firstOrNull { it.url != site.url && store.hasSession(it.url) }
                         if (next != null) switchTo(next) else cookie = null
                     },
-                    onSwitchSite = { showSwitcher = true })
+                    onSwitchSite = { showSwitcher = true },
+                    dashboardSection = dashboardSection,
+                    onDashboardSection = { dashboardSection = it; store.dashboardSection = it })
+                }
+                }
+            }
             }
             }
         }
@@ -357,10 +413,7 @@ fun App(store: Store, activity: MainActivity) {
             Row(
                 Modifier.align(Alignment.TopCenter).statusBarsPadding()
                     .padding(top = 12.dp, start = 20.dp, end = 20.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                        RoundedCornerShape(16.dp))
+                    .liquidGlass(glassLevel, backdrop, RoundedCornerShape(16.dp))
                     .clickable { notice = null }
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -376,7 +429,7 @@ fun App(store: Store, activity: MainActivity) {
                 Modifier.align(Alignment.TopEnd).statusBarsPadding()
                     .padding(top = 14.dp, end = 16.dp))
         }
-        PublishPill(Modifier.align(Alignment.BottomCenter).padding(bottom = 92.dp))
+        PublishPill(glassLevel, backdrop, Modifier.align(Alignment.BottomCenter).padding(bottom = 92.dp))
         GlassTabBar(tab, { tab = it }, glassLevel, backdrop, Modifier.align(Alignment.BottomCenter))
         // Editor overlays the list (not a screen replacement) so the
         // predictive-back swipe reveals the list behind the shrinking
@@ -400,16 +453,35 @@ fun App(store: Store, activity: MainActivity) {
  *  spinner while publishing in the background, check on success, error with
  *  retry on failure. Feedback in the interface, not an alert. */
 @Composable
-fun PublishPill(modifier: Modifier = Modifier) {
+fun PublishPill(glassLevel: Int, backdrop: Backdrop, modifier: Modifier = Modifier) {
     val state = PublishCenter.state
+    var showDiag by remember { mutableStateOf(false) }
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    if (showDiag) {
+        AlertDialog(
+            onDismissRequest = { showDiag = false },
+            containerColor = glassSheetColor(glassLevel),
+            title = { Text("诊断日志") },
+            text = {
+                Text(HaloApi.diagText(), fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.verticalScroll(rememberScrollState()))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(androidx.compose.ui.text.AnnotatedString(HaloApi.diagText()))
+                }) { Text("复制日志") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiag = false }) { Text("关闭") }
+            }
+        )
+    }
     if (state is PublishCenter.State.Idle) return
     val dark = isSystemInDarkTheme()
     Row(
         modifier.padding(horizontal = 20.dp)
-            .shadow(16.dp, CircleShape)
-            .clip(CircleShape)
-            .background(if (dark) Color(0xFF2C2C2E) else Color.White)
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f), CircleShape)
+            .liquidGlass(glassLevel, backdrop, CircleShape)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -419,6 +491,9 @@ fun PublishPill(modifier: Modifier = Modifier) {
                 Spacer(Modifier.width(10.dp))
                 Text(state.label, fontSize = 15.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                TextButton(onClick = { PublishCenter.cancelCurrent() }) {
+                    Text("取消", fontSize = 15.sp)
+                }
             }
             is PublishCenter.State.Done -> {
                 Icon(Icons.Filled.CheckCircle, null, Modifier.size(20.dp), tint = Color(0xFF34C759))
@@ -432,6 +507,12 @@ fun PublishPill(modifier: Modifier = Modifier) {
                 Text(state.label, fontSize = 15.sp, maxLines = 2,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 Spacer(Modifier.width(8.dp))
+                if (state.canRebuild) {
+                    TextButton(onClick = { PublishCenter.rebuild() }) {
+                        Text("重建发布", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                TextButton(onClick = { showDiag = true }) { Text("日志", fontSize = 15.sp) }
                 TextButton(onClick = { PublishCenter.retry() }) { Text("重试", fontSize = 15.sp) }
                 IconButton(onClick = { PublishCenter.dismiss() }, modifier = Modifier.size(44.dp)) {
                     Icon(Icons.Filled.Close, "关闭", Modifier.size(18.dp),
@@ -747,6 +828,8 @@ fun LoginScreen(
                         if (remember) store.saveSite(site.copy(username = username.trim()))
                         store.currentSiteUrl = site.url
                         store.saveSession(site.url, c)
+                        if (store.autoReloginEnabled)
+                            store.saveCredential(site.url, username.trim(), password)
                         onSitesChanged(); onLoggedIn(c)
                     } catch (e: Exception) { error = HaloApi.friendlyError(e) }
                     busy = false
@@ -778,7 +861,7 @@ fun LoginScreen(
 fun SitePickerSheet(
     store: Store, sites: List<Site>, current: Site,
     onDismiss: () -> Unit, onPick: (Site) -> Unit, onSitesChanged: () -> Unit,
-    startAdding: Boolean = false
+    startAdding: Boolean = false, glassLevel: Int = store.glassLevel
 ) {
     val scope = rememberCoroutineScope()
     // Only real saved sites: a blank-url placeholder is never listed, and
@@ -800,7 +883,10 @@ fun SitePickerSheet(
         }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+    ModalBottomSheet(onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = glassSheetColor(glassLevel)) {
+        GlassWindowBlur(glassLevel)
         Column(Modifier.imePadding().verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp).padding(bottom = 36.dp)) {
             Text(if (all.isEmpty()) "添加博客" else "选择博客",
@@ -901,24 +987,114 @@ fun LargeTitle(title: String, subtitle: String? = null) {
     }
 }
 
+/** Optimistic post-list state (老大: 显示文章已发送, 这个就应该立即改变):
+ *  apply a PublishCenter change over whatever list is on screen right
+ *  now, so the badge flips in the same frame the job succeeds. A later
+ *  server re-pull calibrates; [postChangeReflected] tells when the
+ *  server list already agrees and the optimistic entry can retire, so
+ *  a stale in-flight fetch can never flip a badge back. */
+fun applyPostChange(posts: List<PostItem>, change: PublishCenter.PostChange): List<PostItem> {
+    val existing = posts.firstOrNull { it.name == change.postName }
+    return when (change.kind) {
+        PublishCenter.PostChangeKind.Deleted ->
+            posts.filterNot { it.name == change.postName }
+        PublishCenter.PostChangeKind.Published ->
+            if (existing != null) posts.map {
+                if (it.name == change.postName) it.copy(
+                    phase = "PUBLISHED", deleted = false,
+                    title = change.title.ifBlank { it.title }) else it
+            } else listOf(PostItem(change.postName, change.title, change.slug,
+                "PUBLISHED", "", "", 0, 0)) + posts
+        PublishCenter.PostChangeKind.Unpublished ->
+            if (existing != null) posts.map {
+                if (it.name == change.postName) it.copy(
+                    phase = "DRAFT", deleted = false,
+                    title = change.title.ifBlank { it.title }) else it
+            } else listOf(PostItem(change.postName, change.title, change.slug,
+                "DRAFT", "", "", 0, 0)) + posts
+        PublishCenter.PostChangeKind.Synced ->
+            // Synced to a server draft: a recycled/local-only card becomes
+            // 已同步·草稿; an already-published article keeps its phase.
+            if (existing != null) posts.map {
+                if (it.name == change.postName) it.copy(
+                    phase = if (it.deleted) "DRAFT" else it.phase, deleted = false,
+                    title = change.title.ifBlank { it.title }) else it
+            } else listOf(PostItem(change.postName, change.title, change.slug,
+                "DRAFT", "", "", 0, 0)) + posts
+    }
+}
+
+fun applyPostChanges(posts: List<PostItem>,
+                     changes: Map<String, PublishCenter.PostChange>): List<PostItem> =
+    changes.values.sortedBy { it.seq }.fold(posts) { acc, c -> applyPostChange(acc, c) }
+
+/** True when the freshly pulled server list already shows this change,
+ *  so the optimistic override for it can be dropped. */
+fun postChangeReflected(posts: List<PostItem>, change: PublishCenter.PostChange): Boolean {
+    val item = posts.firstOrNull { it.name == change.postName }
+    return when (change.kind) {
+        PublishCenter.PostChangeKind.Published ->
+            item != null && item.phase == "PUBLISHED" && !item.deleted
+        PublishCenter.PostChangeKind.Unpublished ->
+            item != null && item.phase != "PUBLISHED" && !item.deleted
+        PublishCenter.PostChangeKind.Deleted ->
+            item == null || item.deleted
+        PublishCenter.PostChangeKind.Synced ->
+            item != null && !item.deleted
+    }
+}
+
 @Composable
 fun HomeScreen(site: Site, cookie: String, refreshKey: Int, onWrite: () -> Unit,
-               onOpenPost: (PostItem) -> Unit, onAuthExpired: () -> Unit = {}) {
-    var data by remember { mutableStateOf<Overview?>(null) }
+               onOpenPost: (PostItem) -> Unit, onAuthExpired: (String?) -> Unit = {},
+               dashboardSection: String = "recent",
+               onQuickTab: (Tab) -> Unit = {}) {
+    var data by remember { mutableStateOf(ScreenCache.overview[site.url]) }
     var error by remember { mutableStateOf<String?>(null) }
+    var optimistic by remember {
+        mutableStateOf<Map<String, PublishCenter.PostChange>>(emptyMap()) }
     LaunchedEffect(site.url, refreshKey) {
-        try { data = HaloApi.overview(site.url, cookie) }
+        try {
+            val fetched = HaloApi.overview(site.url, cookie)
+            optimistic = optimistic.filterValues { !postChangeReflected(fetched.recent, it) }
+            data = fetched.copy(recent = applyPostChanges(fetched.recent, optimistic))
+        }
         catch (e: CancellationException) { throw e }
-        catch (e: AuthExpiredException) { onAuthExpired() }
+        catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
         catch (e: Exception) { error = HaloApi.friendlyError(e) }
+    }
+    // Publish/unpublish/delete/sync finished somewhere (editor pill or
+    // long-press menu): flip the recent-article badge immediately, then
+    // re-pull the overview to calibrate.
+    LaunchedEffect(data) { data?.let { ScreenCache.overview[site.url] = it } }
+    val seenChangeSeq = remember { PublishCenter.lastPostChange?.seq ?: 0L }
+    LaunchedEffect(PublishCenter.lastPostChange) {
+        val change = PublishCenter.lastPostChange ?: return@LaunchedEffect
+        if (change.seq <= seenChangeSeq || change.siteUrl != site.url) return@LaunchedEffect
+        optimistic = optimistic + (change.postName to change)
+        data = data?.let { it.copy(recent = applyPostChange(it.recent, change)) }
+        try {
+            val fetched = HaloApi.overview(site.url, cookie)
+            optimistic = optimistic.filterValues { !postChangeReflected(fetched.recent, it) }
+            data = fetched.copy(recent = applyPostChanges(fetched.recent, optimistic))
+        } catch (e: CancellationException) { throw e }
+        catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
+        catch (e: Exception) { /* optimistic state stays; next refresh calibrates */ }
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item { LargeTitle(site.name.ifBlank { "首页" }, site.url.removePrefix("https://")) }
         item {
             if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 20.dp))
-            else if (data == null) Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) {
-                CircularProgressIndicator()
+            else if (data == null) Column(Modifier.padding(horizontal = 20.dp)) {
+                // First load only (later switches show cache instantly):
+                // quiet skeleton cards, no full-screen spinner.
+                repeat(2) {
+                    Box(Modifier.fillMaxWidth().height(92.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)))
+                    Spacer(Modifier.height(12.dp))
+                }
             }
         }
         data?.let { d ->
@@ -934,17 +1110,56 @@ fun HomeScreen(site: Site, cookie: String, refreshKey: Int, onWrite: () -> Unit,
                         StatCard("访问", d.visits, Icons.Outlined.Visibility, Modifier.weight(1f))
                     }
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = onWrite, shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().height(54.dp)) {
-                        Icon(Icons.Filled.Edit, null); Spacer(Modifier.width(8.dp))
-                        Text("写文章", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    if (dashboardSection != "quick") {
+                        Button(onClick = onWrite, shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth().height(54.dp)) {
+                            Icon(Icons.Filled.Edit, null); Spacer(Modifier.width(8.dp))
+                            Text("写文章", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                     Spacer(Modifier.height(24.dp))
-                    Text("最近文章", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(8.dp))
+                    // Dashboard lower section, chosen in settings
+                    // (老大: 仪表盘可以选快捷访问或者最近文章).
+                    Text(if (dashboardSection == "quick") "快捷访问" else "最近文章",
+                        fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+                    if (dashboardSection == "quick") {
+                        val entries = listOf(
+                            Triple(Icons.Filled.Edit, "写文章", "新建一篇文章") to onWrite,
+                            Triple(Icons.Outlined.Article, "文章管理", "草稿与已发布") to { onQuickTab(Tab.Posts) },
+                            Triple(Icons.Outlined.ChatBubbleOutline, "评论", "审核与回复") to { onQuickTab(Tab.Comments) },
+                            Triple(Icons.Outlined.FolderOpen, "附件", "图片与文件") to { onQuickTab(Tab.Files) },
+                            Triple(Icons.Outlined.Tune, "设置", "外观、工具栏与诊断") to { onQuickTab(Tab.More) },
+                            Triple(Icons.Outlined.SwapHoriz, "切换博客", "多站点管理") to { onQuickTab(Tab.More) }
+                        )
+                        entries.chunked(2).forEach { rowEntries ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                rowEntries.forEach { (entry, action) ->
+                                    Column(
+                                        Modifier.weight(1f).clip(RoundedCornerShape(20.dp))
+                                            .background(MaterialTheme.colorScheme.surface)
+                                            .clickable { action() }
+                                            .padding(16.dp)
+                                    ) {
+                                        Icon(entry.first, null,
+                                            tint = MaterialTheme.colorScheme.primary)
+                                        Spacer(Modifier.height(10.dp))
+                                        Text(entry.second, fontSize = 17.sp,
+                                            fontWeight = FontWeight.SemiBold)
+                                        Text(entry.third, fontSize = 13.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                if (rowEntries.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                            Spacer(Modifier.height(12.dp))
+                        }
+                    }
                 }
             }
-            items(d.recent) { PostRow(it) { onOpenPost(it) } }
+            if (dashboardSection != "quick") {
+                items(d.recent) { PostRow(it) { onOpenPost(it) } }
+            }
         }
     }
 }
@@ -961,24 +1176,36 @@ fun StatCard(label: String, value: Int, icon: ImageVector, modifier: Modifier = 
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PostRow(post: PostItem, onLongPress: (() -> Unit)? = null, onClick: () -> Unit = {}) {
+fun PostRow(post: PostItem, onLongPress: ((Rect) -> Unit)? = null, onClick: () -> Unit = {}) {
     val haptics = LocalHapticFeedback.current
+    // Window bounds of this card, handed to the context menu so the
+    // preview lifts from exactly where the card sits (iOS style),
+    // instead of a menu floating in the middle of the screen.
+    var bounds by remember { mutableStateOf(Rect.Zero) }
     Column(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth()
+        .onGloballyPositioned { bounds = it.boundsInWindow() }
         .clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)
         .combinedClickable(
             onClick = onClick,
             onLongClick = onLongPress?.let { action ->
-                { haptics.performHapticFeedback(HapticFeedbackType.LongPress); action() }
+                { haptics.performHapticFeedback(HapticFeedbackType.LongPress); action(bounds) }
             }
         ).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(post.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
             val published = post.phase == "PUBLISHED"
-            Text(if (published) "已发布" else "草稿", fontSize = 12.sp,
-                color = if (published) Color(0xFF34C759) else Color(0xFFFF9500),
+            val badge = when {
+                post.deleted -> "回收站" to Color(0xFFFF3B30)
+                published && post.hasUnpublishedChanges ->
+                    "已发布 · 有修改未发布" to Color(0xFFFF9500)
+                published -> "已发布" to Color(0xFF34C759)
+                else -> "已同步 · 草稿" to Color(0xFFFF9500)
+            }
+            Text(badge.first, fontSize = 12.sp,
+                color = badge.second,
                 modifier = Modifier.clip(CircleShape)
-                    .background((if (published) Color(0xFF34C759) else Color(0xFFFF9500)).copy(alpha = 0.14f))
+                    .background(badge.second.copy(alpha = 0.14f))
                     .padding(horizontal = 8.dp, vertical = 3.dp))
         }
         if (post.excerpt.isNotBlank()) {
@@ -996,54 +1223,195 @@ fun PostRow(post: PostItem, onLongPress: (() -> Unit)? = null, onClick: () -> Un
 fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 glassLevel: Int, backdrop: Backdrop,
                 onWrite: () -> Unit, onOpenPost: (PostItem) -> Unit,
-                onOpenDraft: (LocalDraft) -> Unit, onAuthExpired: () -> Unit = {}) {
-    var posts by remember { mutableStateOf<List<PostItem>?>(null) }
+                onOpenDraft: (LocalDraft) -> Unit, onAuthExpired: (String?) -> Unit = {}) {
+    var posts by remember { mutableStateOf(ScreenCache.posts[site.url]) }
     var error by remember { mutableStateOf<String?>(null) }
     var menuPost by remember { mutableStateOf<PostItem?>(null) }
+    var menuAnchor by remember { mutableStateOf(Rect.Zero) }
     var confirmDelete by remember { mutableStateOf<PostItem?>(null) }
+    var confirmDeleteDraft by remember { mutableStateOf<LocalDraft?>(null) }
     var menuBusy by remember { mutableStateOf(false) }
     var previewPost by remember { mutableStateOf<Pair<PostItem, PostDetail>?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // Only unpublished new-post drafts get a list entry. Local copies of
+    // existing articles live in that article's history versions instead,
+    // so the list shows server posts without duplicate draft cards.
+    fun unpublishedDrafts() = store.drafts(site.url).filter { it.postName == null }
+    var drafts by remember { mutableStateOf(unpublishedDrafts()) }
+    var syncing by remember { mutableStateOf(false) }
+    // Optimistic overrides from just-finished publish/unpublish/delete/
+    // sync jobs. Applied over every list assignment until a server pull
+    // reflects them, so badges change immediately and a stale fetch
+    // that started before the job finished cannot flip them back.
+    var optimistic by remember {
+        mutableStateOf<Map<String, PublishCenter.PostChange>>(emptyMap()) }
+    fun visiblePosts(fetched: List<PostItem>): List<PostItem> {
+        optimistic = optimistic.filterValues { !postChangeReflected(fetched, it) }
+        // 摘要优先最新草稿: status.excerpt is the RELEASE excerpt and
+        // stays stale while edits sit in head/local (老大:「标题下面
+        // 内容怎么是固定的」). Overlay the local draft excerpt.
+        val draftExcerpts = store.drafts(site.url)
+            .filter { it.postName != null }
+            .associate { it.postName!! to it.markdown
+                .replace(Regex("""[#>*`\[\]()!]"""), " ")
+                .replace(Regex("""\s+"""), " ").trim().take(120) }
+        return applyPostChanges(
+            fetched.filterNot { it.deleted && !store.hasLocalContent(site.url, it.name) }
+                .map { p -> draftExcerpts[p.name]?.takeIf { it.isNotBlank() }
+                    ?.let { p.copy(excerpt = it) } ?: p },
+            optimistic)
+    }
+    suspend fun fetchAndApply() {
+        posts = visiblePosts(HaloApi.posts(site.url, cookie, 1, 50).second)
+        drafts = unpublishedDrafts()
+    }
     fun reload() {
         // App-scoped: a list reload must not die (or surface a raw
         // cancellation error) when the user switches tab / opens editor.
-        PublishCenter.launch {
-            try { posts = HaloApi.posts(site.url, cookie, 1, 50).second; error = null }
+        PublishCenter.launch(site.url) {
+            try { fetchAndApply(); error = null }
             catch (e: CancellationException) { throw e }
-            catch (e: AuthExpiredException) { onAuthExpired() }
+            catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
             catch (e: Exception) { error = HaloApi.friendlyError(e) }
         }
+    }
+    // A job finished (editor publish pill, long-press menu, autosync):
+    // flip the badge now, then re-pull to calibrate. This is the fix
+    // for 「文章已发送」while the list still said 已同步·草稿.
+    LaunchedEffect(posts) { posts?.let { ScreenCache.posts[site.url] = it } }
+    val seenChangeSeq = remember { PublishCenter.lastPostChange?.seq ?: 0L }
+    LaunchedEffect(PublishCenter.lastPostChange) {
+        val change = PublishCenter.lastPostChange ?: return@LaunchedEffect
+        if (change.seq <= seenChangeSeq || change.siteUrl != site.url) return@LaunchedEffect
+        optimistic = optimistic + (change.postName to change)
+        posts = posts?.let { applyPostChange(it, change) }
+        drafts = unpublishedDrafts()
+        try { fetchAndApply() }
+        catch (e: CancellationException) { throw e }
+        catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
+        catch (e: Exception) { /* optimistic badge stays; next pull calibrates */ }
     }
     // Long-press publish/unpublish/delete go through PublishCenter so the
     // tap reacts immediately with the floating progress pill, the work
     // survives leaving the list, and failure offers retry in Chinese.
     // (Before: rememberCoroutineScope + an unused menuBusy flag meant
     // tapping 发布 looked like nothing happened.)
-    fun menuAction(label: String, doneLabel: String, action: suspend () -> Unit) {
+    fun menuAction(key: String, label: String, doneLabel: String,
+                   changeKind: PublishCenter.PostChangeKind? = null,
+                   changeTitle: String = "", changeSlug: String = "",
+                   onRebuild: (suspend (RebuildCandidate) -> String)? = null,
+                   action: suspend () -> Unit) {
         menuPost = null; menuBusy = true; error = null
-        PublishCenter.start(label) {
+        PublishCenter.start(site.url + "|" + key, label, site.url,
+            onRebuild = onRebuild?.let { rebuild ->
+                { candidate: RebuildCandidate ->
+                    val msg = rebuild(candidate)
+                    try { fetchAndApply() }
+                    catch (e: AuthExpiredException) { throw e }
+                    catch (e: Exception) { /* list refresh only */ }
+                    msg
+                }
+            }) {
             try {
                 action()
-                posts = HaloApi.posts(site.url, cookie, 1, 50).second
+                // Success: broadcast first so the badge flips in this
+                // frame, then calibrate with a server pull. A refresh
+                // failure must not misreport the action as failed.
+                if (changeKind != null) PublishCenter.notifyPostChanged(
+                    site.url, key, changeKind, changeTitle, changeSlug)
+                try { fetchAndApply() }
+                catch (e: AuthExpiredException) { throw e }
+                catch (e: Exception) { error = "操作成功，但列表刷新失败，下拉或切页再看" }
                 doneLabel
             } finally { menuBusy = false }
         }
     }
-    // Only unpublished new-post drafts get a list entry. Local copies of
-    // existing articles live in that article's history versions instead,
-    // so the list shows server posts without duplicate draft cards.
-    fun unpublishedDrafts() = store.drafts(site.url).filter { it.postName == null }
-    var drafts by remember { mutableStateOf(unpublishedDrafts()) }
     LaunchedEffect(site.url, refreshKey) {
         drafts = unpublishedDrafts()
         try {
-            val fetched = HaloApi.posts(site.url, cookie, 1, 50).second
-            posts = fetched
+            var fetched = HaloApi.posts(site.url, cookie, 1, 50).second
+            posts = visiblePosts(fetched)
             store.migrateTitleMatchedDrafts(site.url, fetched.map { it.name to it.title })
             drafts = unpublishedDrafts()
+            // Auto-sync on entering the list (老大定版): local drafts
+            // become server drafts, recycle-bin posts are restored to
+            // drafts, so 后台草稿里能看到, 再由他点发布.
+            // Offline deletes queued earlier:补删 now that we're online.
+            for (name in store.pendingDeletes(site.url)) {
+                try {
+                    HaloApi.deletePost(site.url, cookie, name)
+                    store.clearPendingDelete(site.url, name)
+                    HaloApi.diag("delete-sync: 离线排队删除已补删 $name")
+                } catch (e: ApiException) {
+                    if (e.code == 404) store.clearPendingDelete(site.url, name)
+                } catch (e: Exception) { /* still offline, keep queued */ }
+            }
+            // Server-side deletion syncs down: a synced local draft
+            // whose server post is gone (and list is complete) is
+            // cleared locally too.
+            if (fetched.size < 50) {
+                val serverNames = fetched.map { it.name }.toSet()
+                store.drafts(site.url)
+                    .filter { it.postName != null && it.postName !in serverNames }
+                    .forEach {
+                        HaloApi.diag("delete-sync: 服务器草稿 ${it.postName} 已不存在，清除本地草稿")
+                        store.deleteDraft(it.id)
+                    }
+            }
+            val localOnly = drafts.filter { it.title.isNotBlank() }
+            // Restore recycle-bin drafts only when local content still
+            // exists (本地有 -> 同步上去); otherwise respect the
+            // server-side deletion and clear local copies.
+            val recycledAll = fetched.filter { it.deleted }
+            val recycled = recycledAll.filter { store.hasLocalContent(site.url, it.name) }
+            recycledAll.filterNot { it in recycled }.forEach {
+                store.deleteDraftsForPost(site.url, it.name)
+            }
+            if (recycledAll.isNotEmpty() && recycled.isEmpty()) {
+                posts = visiblePosts(fetched)
+            }
+            if (localOnly.isNotEmpty() || recycled.isNotEmpty()) {
+                syncing = true
+                try {
+                    for (draft in localOnly) {
+                        val slug = draft.slug.trim().lowercase()
+                            .replace(Regex("[^a-z0-9\\-_]"), "-").trim('-')
+                            .ifBlank { "post-" + draft.updatedAt / 1000 }
+                        val html = sanitizeImgHtmlForServer(
+                            com.mohamedrejeb.richeditor.model.RichTextState()
+                                .setMarkdown(draft.markdown).toHtml())
+                        val name = HaloApi.savePost(site.url, cookie, null,
+                            draft.title.trim(), slug, draft.categories, draft.tags,
+                            draft.markdown, html, "markdown")
+                        HaloApi.diag("autosync: 本地草稿「${draft.title}」已同步为服务器草稿 $name")
+                        store.deleteDraft(draft.id)
+                        // Local-only card becomes 已同步·草稿 right away.
+                        drafts = unpublishedDrafts()
+                        PublishCenter.notifyPostChanged(site.url, name,
+                            PublishCenter.PostChangeKind.Synced, draft.title.trim(), slug)
+                    }
+                    for (post in recycled) {
+                        val detail = HaloApi.postDetail(site.url, cookie, post,
+                            requirePostJson = true)
+                        HaloApi.savePost(site.url, cookie, detail, detail.title,
+                            detail.slug, detail.categories, detail.tags,
+                            detail.raw, sanitizeImgHtmlForServer(detail.content), detail.rawType,
+                            PostSettings.fromPostJson(detail.postJson))
+                        HaloApi.diag("autosync: 回收站文章「${post.title}」已恢复为服务器草稿")
+                        PublishCenter.notifyPostChanged(site.url, post.name,
+                            PublishCenter.PostChangeKind.Synced, post.title, post.slug)
+                    }
+                    fetched = HaloApi.posts(site.url, cookie, 1, 50).second
+                    posts = visiblePosts(fetched)
+                    drafts = unpublishedDrafts()
+                } catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
+                catch (e: Exception) {
+                    error = "草稿自动同步失败：" + HaloApi.friendlyError(e)
+                } finally { syncing = false }
+            }
         } catch (e: CancellationException) { throw e }
-        catch (e: AuthExpiredException) { onAuthExpired() }
+        catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
         catch (e: Exception) { error = HaloApi.friendlyError(e) }
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
@@ -1067,13 +1435,12 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                     Text(draft.title.ifBlank { "无标题草稿" }, fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("未发布草稿", fontSize = 12.sp, color = Color(0xFFFF9500),
+                    Text(if (syncing) "同步中…" else "仅本地 · 未同步", fontSize = 12.sp, color = Color(0xFFFF9500),
                         modifier = Modifier.clip(CircleShape)
                             .background(Color(0xFFFF9500).copy(alpha = 0.14f))
                             .padding(horizontal = 8.dp, vertical = 3.dp))
-                    IconButton(onClick = {
-                        store.deleteDraft(draft.id); drafts = unpublishedDrafts()
-                    }, modifier = Modifier.size(44.dp)) {
+                    IconButton(onClick = { confirmDeleteDraft = draft },
+                        modifier = Modifier.size(44.dp)) {
                         Icon(Icons.Outlined.DeleteOutline, "删除草稿", Modifier.size(20.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -1087,23 +1454,31 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 Spacer(Modifier.height(8.dp))
                 Text(
                     java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
-                        .format(java.util.Date(draft.updatedAt)) + " 未发布 · 自动保存 · 点开接着写",
+                        .format(java.util.Date(draft.updatedAt)) + " 仅本地 · 点开点发布同步到博客",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         item {
             when {
+                syncing -> Text("正在把本地草稿同步到博客…",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp))
                 error != null -> Text(error!!, color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(horizontal = 20.dp))
-                posts == null -> Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) {
-                    CircularProgressIndicator()
+                posts == null -> Column(Modifier.padding(horizontal = 20.dp)) {
+                    repeat(3) {
+                        Box(Modifier.fillMaxWidth().height(92.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)))
+                        Spacer(Modifier.height(12.dp))
+                    }
                 }
                 posts!!.isEmpty() && drafts.isEmpty() -> Text("还没有文章，点右上角写文章开始第一篇。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 20.dp))
             }
         }
-        items(posts ?: emptyList()) { post -> PostRow(post, onLongPress = { menuPost = post }) { onOpenPost(post) } }
+        items(posts ?: emptyList()) { post -> PostRow(post, onLongPress = { anchor -> menuAnchor = anchor; menuPost = post }) { onOpenPost(post) } }
     }
     // iOS-style context menu (apple-design context-menus): the long-pressed
     // card lifts above a dimmed/blurred backdrop, menu is a grouped
@@ -1112,26 +1487,54 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
     menuPost?.let { post ->
         val published = post.phase == "PUBLISHED"
         PostContextMenu(
-            post = post, published = published,
+            post = post, published = published, anchor = menuAnchor,
             glassLevel = glassLevel, backdrop = backdrop,
             onDismiss = { menuPost = null },
             onPreview = {
                 menuPost = null; error = null
-                PublishCenter.launch {
+                PublishCenter.launch(site.url) {
                     try {
                         val detail = HaloApi.postDetail(site.url, cookie, post)
                         previewPost = post to detail
-                    } catch (e: Exception) { error = HaloApi.friendlyError(e) }
+                    } catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
+                    catch (e: Exception) { error = HaloApi.friendlyError(e) }
                 }
             },
             onEdit = { menuPost = null; onOpenPost(post) },
             onTogglePublish = {
-                if (published) menuAction("正在取消发布「${post.title}」…", "已取消发布，文章回到草稿") {
+                if (published) menuAction(post.name, "正在取消发布「${post.title}」…", "已取消发布，文章回到草稿",
+                    changeKind = PublishCenter.PostChangeKind.Unpublished,
+                    changeTitle = post.title, changeSlug = post.slug) {
                     HaloApi.unpublishPost(site.url, cookie, post.name) }
-                else menuAction("正在发布「${post.title}」…", "文章已发布") {
+                else menuAction(post.name, "正在发布「${post.title}」…", "文章已发布",
+                    changeKind = PublishCenter.PostChangeKind.Published,
+                    changeTitle = post.title, changeSlug = post.slug,
+                    onRebuild = { candidate ->
+                        val newName = HaloApi.rebuildPublish(site.url, cookie, candidate)
+                        PublishCenter.notifyPostChanged(site.url, newName,
+                            PublishCenter.PostChangeKind.Published, post.title, post.slug)
+                        "文章已重建发布，旧草稿已保留"
+                    }) {
                     HaloApi.publishPost(site.url, cookie, post.name) }
             },
             onHistory = { menuPost = null; onOpenPost(post) },
+            onVisibilityChange = { value ->
+                val old = post.visible
+                posts = posts?.map {
+                    if (it.name == post.name) it.copy(visible = value) else it }
+                menuAction(post.name, "正在更新可见性…",
+                    "可见性已更新为${visibilityLabel(value)}",
+                    changeKind = PublishCenter.PostChangeKind.Synced,
+                    changeTitle = post.title, changeSlug = post.slug) {
+                    try {
+                        HaloApi.setPostVisibility(site.url, cookie, post, value)
+                    } catch (e: Exception) {
+                        posts = posts?.map {
+                            if (it.name == post.name) it.copy(visible = old) else it }
+                        throw e
+                    }
+                }
+            },
             onDelete = { confirmDelete = post; menuPost = null }
         )
     }
@@ -1141,10 +1544,11 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
             try { flow.collect { } } catch (e: Exception) { }
             previewPost = null
         }
-        val bodyHtml = if (detail.rawType == "markdown" || detail.content.isBlank())
-            com.mohamedrejeb.richeditor.model.RichTextState()
-                .setMarkdown(detail.raw).toHtml()
-        else detail.content
+        val bodyHtml = sanitizeImgHtmlForServer(
+            if (detail.rawType == "markdown" || detail.content.isBlank())
+                com.mohamedrejeb.richeditor.model.RichTextState()
+                    .setMarkdown(detail.raw).toHtml()
+            else detail.content)
         Box(Modifier.fillMaxSize()) {
             ArticlePreview(
                 title = post.title,
@@ -1154,24 +1558,75 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                 cover = PostSettings.fromPostJson(detail.postJson).cover,
                 bodyHtml = bodyHtml,
                 baseUrl = site.url,
-                onClose = { previewPost = null }
+                onClose = { previewPost = null },
+                webPreviewUrl = site.url.trimEnd('/') + "/preview/posts/" + post.name,
+                webCookie = HaloApi.currentCookie(site.url, cookie),
+                initialMode = store.previewMode,
+                onModeChange = { store.previewMode = it },
+                glassLevel = glassLevel
             )
         }
     }
     confirmDelete?.let { post ->
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
+            containerColor = glassSheetColor(glassLevel),
             title = { Text("删除这篇文章？") },
-            text = { Text("「${post.title}」将从博客删除，此操作不可恢复。") },
+            text = { Text("「${post.title}」的本地草稿和博客上的文章将一起删除。离线时先删本地，联网后自动补删服务器。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = null
-                    menuAction("正在删除「${post.title}」…", "文章已删除") {
-                        HaloApi.deletePost(site.url, cookie, post.name) }
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                    store.deleteDraftsForPost(site.url, post.name)
+                    // Card leaves the list the moment delete is confirmed;
+                    // server delete (or offline queue) runs behind it.
+                    posts = posts?.filterNot { it.name == post.name }
+                    drafts = unpublishedDrafts()
+                    menuAction(post.name, "正在删除「${post.title}」…", "文章已删除，本地和博客都已清除",
+                        changeKind = PublishCenter.PostChangeKind.Deleted,
+                        changeTitle = post.title, changeSlug = post.slug) {
+                        try {
+                            HaloApi.deletePost(site.url, cookie, post.name)
+                        } catch (e: AuthExpiredException) { throw e }
+                        catch (e: Exception) {
+                            // Offline: queue the server delete, local is
+                            // already cleared;补删 on next list load.
+                            store.queueDelete(site.url, post.name)
+                            HaloApi.diag("delete-sync: 离线删除已排队 ${post.name}")
+                        }
+                    }
+                }) { Text("两边都删", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = null }) { Text("取消") }
+            },
+            shape = RoundedCornerShape(24.dp)
+        )
+    }
+    confirmDeleteDraft?.let { draft ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteDraft = null },
+            containerColor = glassSheetColor(glassLevel),
+            title = { Text("删除这篇草稿？") },
+            text = { Text("「${draft.title.ifBlank { "无标题草稿" }}」的本地草稿将删除；如果它已同步到博客，博客上的草稿也会一起删除。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteDraft = null
+                    val postName = draft.postName
+                    store.deleteDraft(draft.id)
+                    drafts = unpublishedDrafts()
+                    if (postName != null) {
+                        posts = posts?.filterNot { it.name == postName }
+                        PublishCenter.launch(site.url) {
+                            try { HaloApi.deletePost(site.url, cookie, postName) }
+                            catch (e: Exception) { store.queueDelete(site.url, postName) }
+                            PublishCenter.notifyPostChanged(site.url, postName,
+                                PublishCenter.PostChangeKind.Deleted, draft.title, draft.slug)
+                        }
+                    }
+                }) { Text("两边都删", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteDraft = null }) { Text("取消") }
             },
             shape = RoundedCornerShape(24.dp)
         )
@@ -1192,10 +1647,234 @@ fun Placeholder(title: String, hint: String, icon: ImageVector) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+/** 附件 Tab (老大: 上传图片与附件联动): real attachment list with
+ *  group （文件夹） filter, rename, refresh on becoming active so a
+ *  just-uploaded image shows up immediately. */
+fun AttachmentsScreen(site: Site, cookie: String, active: Boolean,
+                      glassLevel: Int = 1,
+                      onAuthExpired: (String?) -> Unit = {}) {
+    var items by remember(site.url) { mutableStateOf<List<AttachmentItem>>(emptyList()) }
+    var groups by remember(site.url) { mutableStateOf<List<AttachmentGroup>>(emptyList()) }
+    var filterGroup by remember(site.url) { mutableStateOf<String?>(null) }
+    var loading by remember(site.url) { mutableStateOf(true) }
+    var error by remember(site.url) { mutableStateOf<String?>(null) }
+    var renameTarget by remember { mutableStateOf<AttachmentItem?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    fun reload() {
+        scope.launch {
+            try {
+                groups = HaloApi.attachmentGroups(site.url, cookie)
+                items = HaloApi.listAttachments(site.url, cookie)
+                error = null
+            } catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
+            catch (e: Exception) { error = HaloApi.friendlyError(e) }
+            loading = false
+        }
+    }
+    LaunchedEffect(site.url, active) { if (active) reload() }
+    val shown = if (filterGroup == null) items
+        else items.filter { it.groupName == filterGroup }
+    Column(Modifier.fillMaxSize()) {
+        LargeTitle("附件")
+        if (groups.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val chips = listOf<AttachmentGroup?>(null) + groups
+                chips.forEach { g ->
+                    val selected = filterGroup == g?.name
+                    Box(Modifier.clip(CircleShape)
+                        .background(if (selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surface)
+                        .clickable { filterGroup = g?.name }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)) {
+                        Text(g?.displayName ?: "全部", fontSize = 14.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+            }
+        }
+        when {
+            loading && items.isEmpty() -> Column(Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center) {
+                CircularProgressIndicator()
+            }
+            error != null && items.isEmpty() -> Column(Modifier.fillMaxSize()
+                .padding(40.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center) {
+                Text(error!!, color = MaterialTheme.colorScheme.error, fontSize = 15.sp)
+                Spacer(Modifier.height(16.dp))
+                Button(onClick = { loading = true; reload() },
+                    shape = RoundedCornerShape(14.dp)) { Text("重试") }
+            }
+            shown.isEmpty() -> Column(Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center) {
+                Icon(Icons.Outlined.FolderOpen, null, Modifier.size(52.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(14.dp))
+                Text("暂无附件，在编辑器里上传图片后会出现在这里",
+                    fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 40.dp))
+            }
+            else -> LazyColumn(Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
+                    top = 8.dp, bottom = 104.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(shown, key = { it.name }) { item ->
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .combinedClickable(onClick = {},
+                            onLongClick = {
+                                renameTarget = item
+                                renameText = item.displayName
+                            })
+                        .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (item.mediaType.startsWith("image") &&
+                            item.permalink.isNotBlank()) {
+                            Box(Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)) {
+                                PreviewImage(item.permalink, Modifier.fillMaxSize())
+                            }
+                        } else {
+                            Box(Modifier.size(56.dp).clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                                contentAlignment = Alignment.Center) {
+                                Icon(Icons.Outlined.InsertDriveFile, null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(item.displayName.ifBlank { item.name },
+                                fontSize = 16.sp, fontWeight = FontWeight.Medium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(3.dp))
+                            val groupLabel = groups.firstOrNull {
+                                it.name == item.groupName }?.displayName
+                            Text(listOfNotNull(groupLabel,
+                                if (item.size > 0) "%.1f KB".format(item.size / 1024.0)
+                                else null).joinToString(" · "),
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        IconButton(onClick = {
+                            renameTarget = item; renameText = item.displayName
+                        }) {
+                            Icon(Icons.Outlined.Edit, "改名", Modifier.size(20.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (renameTarget != null) {
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("附件改名") },
+            text = {
+                OutlinedTextField(renameText, { renameText = it }, singleLine = true,
+                    label = { Text("名称") }, shape = RoundedCornerShape(12.dp))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = renameTarget!!; val name = renameText.trim()
+                    renameTarget = null
+                    if (name.isNotBlank()) scope.launch {
+                        try {
+                            HaloApi.renameAttachment(site.url, cookie, target.name, name)
+                            reload()
+                        } catch (e: AuthExpiredException) {
+                            onAuthExpired(e.siteUrl ?: site.url)
+                        } catch (e: Exception) { error = HaloApi.friendlyError(e) }
+                    }
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+            },
+            shape = RoundedCornerShape(24.dp))
+    }
+}
+
 @Composable
 fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int,
-    onGlassLevel: (Int) -> Unit, onLogout: () -> Unit, onSwitchSite: () -> Unit) {
+    onGlassLevel: (Int) -> Unit, onLogout: () -> Unit, onSwitchSite: () -> Unit,
+    dashboardSection: String = "recent",
+    onDashboardSection: (String) -> Unit = {}) {
     var fingerprint by remember { mutableStateOf(store.fingerprintEnabled) }
+    var diagOn by remember { mutableStateOf(store.diagEnabled) }
+    var autoRelogin by remember { mutableStateOf(store.autoReloginEnabled) }
+    var showReloginDialog by remember { mutableStateOf(false) }
+    var reloginPassword by remember { mutableStateOf("") }
+    var showDiag by remember { mutableStateOf(false) }
+    var showToolbarCustomize by remember { mutableStateOf(false) }
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    if (showToolbarCustomize) {
+        ToolbarCustomizeSheet(store, onDismiss = { showToolbarCustomize = false }, glassLevel = glassLevel)
+    }
+    if (showDiag) {
+        AlertDialog(
+            onDismissRequest = { showDiag = false },
+            containerColor = glassSheetColor(glassLevel),
+            title = { Text("诊断日志") },
+            text = {
+                Text(HaloApi.diagText(), fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.verticalScroll(rememberScrollState()))
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(androidx.compose.ui.text.AnnotatedString(HaloApi.diagText()))
+                }) { Text("复制") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { HaloApi.clearDiag(); showDiag = false }) { Text("清空") }
+                    TextButton(onClick = { showDiag = false }) { Text("关闭") }
+                }
+            }
+        )
+    }
+    if (showReloginDialog) {
+        AlertDialog(
+            onDismissRequest = { showReloginDialog = false; reloginPassword = "" },
+            title = { Text("开启自动重登") },
+            text = {
+                Column {
+                    Text("登录过期且静默续期失败时，用这里保存的密码自动重新登录。密码加密保存在本机，关掉开关立即删除。",
+                        fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(14.dp))
+                    OutlinedTextField(reloginPassword, { reloginPassword = it },
+                        singleLine = true, label = { Text("博客密码") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        shape = RoundedCornerShape(12.dp))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (reloginPassword.isNotEmpty()) {
+                        store.saveCredential(site.url, site.username, reloginPassword)
+                        store.autoReloginEnabled = true; autoRelogin = true
+                    }
+                    reloginPassword = ""; showReloginDialog = false
+                }) { Text("保存并开启") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    reloginPassword = ""; showReloginDialog = false
+                }) { Text("取消") }
+            },
+            shape = RoundedCornerShape(24.dp))
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 104.dp)) {
         item { LargeTitle("更多") }
         item {
@@ -1228,6 +1907,25 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
                             fingerprint = v; store.fingerprintEnabled = v
                         }, enabled = activity.biometricAvailable())
                     }
+                    HorizontalDivider(Modifier.padding(start = 52.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.Login, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("登录过期自动重登", fontSize = 17.sp)
+                            Text("过期先静默续期，失败用加密保存的密码自动登录",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(autoRelogin, { v ->
+                            if (v) showReloginDialog = true
+                            else {
+                                autoRelogin = false; store.autoReloginEnabled = false
+                                store.clearCredential(site.url)
+                            }
+                        })
+                    }
                 }
                 Spacer(Modifier.height(24.dp))
                 Text("外观", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1239,7 +1937,7 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text("液态玻璃", fontSize = 17.sp)
-                            Text("底部导航栏的玻璃强度", fontSize = 12.sp,
+                            Text("导航、工具栏与菜单的玻璃强度", fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
@@ -1256,6 +1954,64 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
                                 Icon(Icons.Filled.Check, "当前", tint = MaterialTheme.colorScheme.primary)
                         }
                     }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("首页仪表盘", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.Dashboard, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("仪表盘下方显示", fontSize = 17.sp)
+                            Text("切换立即生效", fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    listOf("quick" to "快捷访问", "recent" to "最近文章")
+                        .forEachIndexed { i, (value, label) ->
+                            if (i > 0) HorizontalDivider(Modifier.padding(start = 52.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                                .clickable { onDashboardSection(value) }
+                                .padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text(label, fontSize = 17.sp, modifier = Modifier.weight(1f)
+                                    .padding(start = 36.dp))
+                                if (dashboardSection == value)
+                                    Icon(Icons.Filled.Check, "当前",
+                                        tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("编辑器", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                    SettingRow(Icons.Outlined.Tune, "自定义工具栏", onClick = { showToolbarCustomize = true })
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("诊断", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.BugReport, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("诊断日志", fontSize = 17.sp)
+                            Text("记录同步/发布/登录每步请求与结果，不记密码和令牌",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(diagOn, { v ->
+                            diagOn = v; store.diagEnabled = v; HaloApi.diagEnabled = v
+                            if (v) HaloApi.diag("诊断日志已开启")
+                        })
+                    }
+                    HorizontalDivider(Modifier.padding(start = 52.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingRow(Icons.Outlined.Description, "查看诊断日志", onClick = { showDiag = true })
                 }
                 Spacer(Modifier.height(24.dp))
                 Text("博客", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1328,136 +2084,200 @@ fun GlassCircleButton(glassLevel: Int, backdrop: Backdrop,
     }
 }
 
-/** iOS context menu: lifted card preview + grouped frosted menu. */
+/** iOS context menu (apple-design: context-menus.md + menus.md +
+ *  liquid-glass.md + motion.md), per 老大真机反馈: the article card is
+ *  NOT duplicated as a preview — the original card stays exactly where
+ *  it sits, kept sharp and bright through a cut-out in the dimmed
+ *  scrim with a highlight ring, and the grouped glass menu pops
+ *  directly below it (above it when there is no room below). Menu
+ *  material is regular Liquid Glass (text-heavy functional layer)
+ *  following the glass three levels (无 = opaque, 标准/极致 = more
+ *  translucent fill + highlight). No window blur-behind: that would
+ *  blur the original card too. Rows are 50dp with 17sp labels left
+ *  and SF-Symbol-style icons right; separators are hairlines inset
+ *  from the leading edge; the destructive action sits last in its
+ *  own red group. Brief spring scale/fade from the card edge; tap
+ *  outside or swipe down dismisses. */
 @Composable
-fun PostContextMenu(post: PostItem, published: Boolean, glassLevel: Int,
-                    backdrop: Backdrop, onDismiss: () -> Unit,
+fun PostContextMenu(post: PostItem, published: Boolean, anchor: Rect,
+                    glassLevel: Int, backdrop: Backdrop, onDismiss: () -> Unit,
                     onPreview: () -> Unit, onEdit: () -> Unit,
                     onTogglePublish: () -> Unit, onHistory: () -> Unit,
+                    onVisibilityChange: (String) -> Unit = {},
                     onDelete: () -> Unit) {
+    var menuPage by remember(post.name) { mutableStateOf("main") }
     val dark = isSystemInDarkTheme()
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
     val scale by animateFloatAsState(
-        targetValue = if (shown) 1f else 0.92f,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (shown) 1f else 0.94f,
+        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
         label = "ctxScale")
     val alpha by animateFloatAsState(
         targetValue = if (shown) 1f else 0f,
-        animationSpec = tween(220, easing = EaseOutCubic), label = "ctxAlpha")
+        animationSpec = tween(200, easing = EaseOutCubic), label = "ctxAlpha")
+    var dragY by remember { mutableFloatStateOf(0f) }
+    val dragAnim by animateFloatAsState(
+        targetValue = dragY,
+        animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium),
+        label = "ctxDrag")
     Dialog(onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        // Real glass: blur the window behind the dialog (Android 12+)
-        // so the menu groups below are translucent frosted material
-        // over the blurred list, iOS context-menu style. Older Android
-        // falls back to the dim + translucent fill.
-        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
-        DisposableEffect(dialogWindow) {
-            if (Build.VERSION.SDK_INT >= 31) {
-                dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-                dialogWindow?.attributes = dialogWindow.attributes?.apply {
-                    blurBehindRadius = if (glassLevel == 2) 64 else 42
-                }
-            }
-            onDispose { }
-        }
-        Box(Modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = if (dark) 0.38f else 0.20f))
-            .clickable(onClick = onDismiss)
-            .padding(horizontal = 28.dp),
-            contentAlignment = Alignment.Center) {
-            Column(
-                Modifier.fillMaxWidth().widthIn(max = 360.dp)
-                    .graphicsLayer { scaleX = scale; scaleY = scale; this.alpha = alpha }
-                    .clickable(enabled = false) { }
-            ) {
-                // Lifted preview of the pressed card.
-                Column(Modifier.fillMaxWidth()
-                    .shadow(28.dp, RoundedCornerShape(20.dp))
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(post.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f), maxLines = 2,
-                            overflow = TextOverflow.Ellipsis)
-                        Text(if (published) "已发布" else "草稿", fontSize = 12.sp,
-                            color = if (published) Color(0xFF34C759) else Color(0xFFFF9500),
-                            modifier = Modifier.clip(CircleShape)
-                                .background((if (published) Color(0xFF34C759) else Color(0xFFFF9500))
-                                    .copy(alpha = 0.14f))
-                                .padding(horizontal = 8.dp, vertical = 3.dp))
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        var origin by remember { mutableStateOf(Rect.Zero) }
+        BoxWithConstraints(Modifier.fillMaxSize()
+            .onGloballyPositioned { origin = it.boundsInWindow() }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null, onClick = onDismiss)
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragEnd = { if (dragY > 90f) onDismiss() else dragY = 0f },
+                    onDragCancel = { dragY = 0f }
+                ) { _, dy -> if (dy > 0 || dragY > 0) dragY = (dragY + dy).coerceAtLeast(0f) }
+            }) {
+            val screenW = maxWidth
+            val screenH = maxHeight
+            with(density) {
+                val anchorLeft = if (anchor.width > 0) (anchor.left - origin.left).toDp() else 20.dp
+                val anchorTop = if (anchor.height > 0) (anchor.top - origin.top).toDp() else 160.dp
+                val anchorW = if (anchor.width > 0) anchor.width.toDp() else screenW - 40.dp
+                val anchorH = if (anchor.height > 0) anchor.height.toDp() else 96.dp
+                // Dim everything except the original card: scrim with a
+                // rounded-rect cut-out over the card + highlight ring, so
+                // the card itself stays in place, sharp and bright.
+                val scrimAlpha = (if (dark) 0.55f else 0.32f) * alpha
+                Canvas(Modifier.fillMaxSize()) {
+                    val cardLeft = anchorLeft.toPx(); val cardTop = anchorTop.toPx()
+                    val cardW = anchorW.toPx(); val cardH = anchorH.toPx()
+                    val radius = 20.dp.toPx()
+                    val path = Path().apply {
+                        fillType = PathFillType.EvenOdd
+                        addRect(Rect(0f, 0f, size.width, size.height))
+                        addRoundRect(androidx.compose.ui.geometry.RoundRect(
+                            cardLeft, cardTop, cardLeft + cardW, cardTop + cardH,
+                            CornerRadius(radius, radius)))
                     }
-                    if (post.excerpt.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(post.excerpt, fontSize = 15.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    Text("${post.publishTime}  ·  访问 ${post.visits}  ·  评论 ${post.comments}",
-                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    drawPath(path, Color.Black.copy(alpha = scrimAlpha))
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.35f * alpha),
+                        topLeft = androidx.compose.ui.geometry.Offset(cardLeft, cardTop),
+                        size = androidx.compose.ui.geometry.Size(cardW, cardH),
+                        cornerRadius = CornerRadius(radius, radius),
+                        style = Stroke(width = 1.dp.toPx()))
                 }
-                Spacer(Modifier.height(12.dp))
-                // Grouped frosted menu card.
-                val menuShape = RoundedCornerShape(18.dp)
-                var menuModifier = Modifier.fillMaxWidth()
-                // Dialog = separate window; backdrop sampling is unsafe here.
-                // Regular frosted material per apple-design (text-heavy surface).
-                menuModifier = menuModifier.shadow(24.dp, menuShape).clip(menuShape)
-                    .background(Brush.verticalGradient(listOf(
-                        (if (dark) Color(0xFF3A3A3C) else Color.White)
-                            .copy(alpha = if (glassLevel == 0) 0.98f else 0.72f),
-                        (if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7))
-                            .copy(alpha = if (glassLevel == 0) 0.98f else 0.66f))))
-                    .border(0.5.dp, Color.White.copy(alpha = if (dark) 0.18f else 0.55f), menuShape)
-                Column(menuModifier) {
+                val menuW = minOf(252.dp, anchorW)
+                val rows = if (menuPage == "visibility") 4 else 5
+                val menuH = 50.dp * rows + 4.dp
+                val deleteH = 50.dp
+                val gap = 10.dp
+                val blockH = menuH + 8.dp + deleteH
+                val left = anchorLeft.coerceIn(16.dp, maxOf(16.dp, screenW - menuW - 16.dp))
+                // Directly below the original card; flip above it when
+                // there is no room below, clamp only as a last resort.
+                val belowTop = anchorTop + anchorH + gap
+                val aboveTop = anchorTop - gap - blockH
+                val top = when {
+                    belowTop + blockH <= screenH - 24.dp -> belowTop
+                    aboveTop >= 48.dp -> aboveTop
+                    else -> belowTop.coerceIn(48.dp, maxOf(48.dp, screenH - blockH - 24.dp))
+                }
+                val originX = ((anchorLeft + anchorW / 2 - left) / menuW).coerceIn(0f, 1f)
+                val originY = if (top >= anchorTop) 0f else 1f
+                Column(
+                    Modifier.offset { IntOffset(left.roundToPx(), top.roundToPx()) }
+                        .width(menuW)
+                        .offset { IntOffset(0, dragAnim.roundToInt()) }
+                        .graphicsLayer {
+                            scaleX = scale; scaleY = scale; this.alpha = alpha
+                            transformOrigin = TransformOrigin(originX, originY)
+                        }
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragEnd = { if (dragY > 90f) onDismiss() else dragY = 0f },
+                                onDragCancel = { dragY = 0f }
+                            ) { _, dy -> if (dy > 0 || dragY > 0) dragY = (dragY + dy).coerceAtLeast(0f) }
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null) { }
+                ) {
+                    val menuShape = RoundedCornerShape(20.dp)
+                    val fillAlpha = when (glassLevel) { 0 -> 0.98f; 2 -> 0.68f; else -> 0.80f }
+                    fun glassModifier(shape: RoundedCornerShape) = Modifier
+                        .shadow(28.dp, shape).clip(shape)
+                        .background(Brush.verticalGradient(listOf(
+                            (if (dark) Color(0xFF48484A) else Color.White)
+                                .copy(alpha = fillAlpha),
+                            (if (dark) Color(0xFF2C2C2E) else Color(0xFFF2F2F7))
+                                .copy(alpha = (fillAlpha - 0.06f).coerceAtLeast(0.55f)))))
+                        .border(0.5.dp,
+                            Color.White.copy(alpha = when {
+                                glassLevel == 0 -> if (dark) 0.10f else 0.35f
+                                dark -> 0.22f
+                                else -> 0.65f
+                            }), shape)
                     @Composable
-                    fun Row2(label: String, icon: ImageVector, danger: Boolean = false,
-                             onClick: () -> Unit) {
-                        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                            .clickable(onClick = onClick)
-                            .padding(horizontal = 18.dp),
+                    fun MenuRow(label: String, icon: ImageVector,
+                                danger: Boolean = false, trailingText: String? = null,
+                                onClick: () -> Unit) {
+                        val interaction = remember { MutableInteractionSource() }
+                        val pressed by interaction.collectIsPressedAsState()
+                        Row(Modifier.fillMaxWidth().height(50.dp)
+                            .background(if (pressed)
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+                                else Color.Transparent)
+                            .clickable(interactionSource = interaction,
+                                indication = null, onClick = onClick)
+                            .padding(start = 16.dp, end = 14.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             Text(label, fontSize = 17.sp,
                                 color = if (danger) MaterialTheme.colorScheme.error
                                         else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f))
-                            Icon(icon, null, Modifier.size(21.dp),
+                            if (trailingText != null) {
+                                Text(trailingText, fontSize = 15.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Icon(icon, null, Modifier.size(20.dp),
                                 tint = if (danger) MaterialTheme.colorScheme.error
                                        else MaterialTheme.colorScheme.onSurface)
                         }
                     }
                     @Composable
                     fun Sep() = HorizontalDivider(
-                        Modifier.padding(start = 18.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-                    Row2("预览", Icons.Outlined.Visibility, onClick = onPreview); Sep()
-                    Row2("编辑", Icons.Outlined.Edit, onClick = onEdit); Sep()
-                    if (published) Row2("取消发布", Icons.Outlined.VisibilityOff, onClick = onTogglePublish)
-                    else Row2("发布", Icons.Outlined.Publish, onClick = onTogglePublish)
-                    Sep()
-                    Row2("历史版本", Icons.Outlined.History, onClick = onHistory)
-                }
-                Spacer(Modifier.height(10.dp))
-                // Destructive group, separated like iOS.
-                val delShape = RoundedCornerShape(18.dp)
-                var delModifier = Modifier.fillMaxWidth()
-                delModifier = delModifier.shadow(24.dp, delShape).clip(delShape)
-                    .background(Brush.verticalGradient(listOf(
-                        (if (dark) Color(0xFF3A3A3C) else Color.White)
-                            .copy(alpha = if (glassLevel == 0) 0.98f else 0.72f),
-                        (if (dark) Color(0xFF1C1C1E) else Color(0xFFF2F2F7))
-                            .copy(alpha = if (glassLevel == 0) 0.98f else 0.66f))))
-                    .border(0.5.dp, Color.White.copy(alpha = if (dark) 0.18f else 0.55f), delShape)
-                Row(delModifier.heightIn(min = 52.dp).clickable(onClick = onDelete)
-                    .padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("删除文章", fontSize = 17.sp,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.weight(1f))
-                    Icon(Icons.Outlined.DeleteOutline, null, Modifier.size(21.dp),
-                        tint = MaterialTheme.colorScheme.error)
+                        Modifier.padding(start = 16.dp),
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
+                    Column(glassModifier(menuShape).fillMaxWidth()) {
+                        if (menuPage == "visibility") {
+                            MenuRow("可见性", Icons.Filled.ArrowBackIosNew,
+                                onClick = { menuPage = "main" }); Sep()
+                            VISIBILITY_OPTIONS.forEachIndexed { i, (value, label) ->
+                                if (i > 0) Sep()
+                                MenuRow(label, visibilityIcon(value),
+                                    trailingText = if (post.visible == value) "✓" else null,
+                                    onClick = { onVisibilityChange(value) })
+                            }
+                        } else {
+                            MenuRow("预览", Icons.Outlined.Visibility, onClick = onPreview); Sep()
+                            MenuRow("编辑", Icons.Outlined.Edit, onClick = onEdit); Sep()
+                            if (published) MenuRow("取消发布", Icons.Outlined.VisibilityOff,
+                                onClick = onTogglePublish)
+                            else MenuRow("发布", Icons.Outlined.Publish, onClick = onTogglePublish)
+                            Sep()
+                            MenuRow("可见性", Icons.Filled.ChevronRight,
+                                trailingText = visibilityLabel(post.visible),
+                                onClick = { menuPage = "visibility" }); Sep()
+                            MenuRow("历史版本", Icons.Outlined.History, onClick = onHistory)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Column(glassModifier(menuShape).fillMaxWidth()) {
+                        MenuRow("删除文章", Icons.Outlined.DeleteOutline,
+                            danger = true, onClick = onDelete)
+                    }
                 }
             }
         }

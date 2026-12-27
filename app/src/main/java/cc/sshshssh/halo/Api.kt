@@ -26,7 +26,12 @@ import javax.crypto.Cipher
 data class PostItem(
     val name: String, val title: String, val slug: String, val phase: String,
     val publishTime: String, val excerpt: String, val visits: Int, val comments: Int,
-    val categories: List<String> = emptyList(), val tags: List<String> = emptyList()
+    val categories: List<String> = emptyList(), val tags: List<String> = emptyList(),
+    val deleted: Boolean = false,
+    /** PUBLIC | INTERNAL | PRIVATE (spec.visible). */
+    val visible: String = "PUBLIC",
+    /** headSnapshot != releaseSnapshot: 已发布但有修改未发布. */
+    val hasUnpublishedChanges: Boolean = false
 )
 
 data class Taxon(val name: String, val displayName: String)
@@ -35,8 +40,13 @@ data class PostDetail(
     val name: String, val title: String, val slug: String, val phase: String,
     val categories: List<String>, val tags: List<String>,
     val raw: String, val content: String, val rawType: String,
-    val postJson: JSONObject?
+    val postJson: JSONObject?, val deleted: Boolean = false
 )
+
+data class AttachmentGroup(val name: String, val displayName: String)
+data class AttachmentItem(val name: String, val displayName: String,
+    val permalink: String, val mediaType: String, val size: Long,
+    val groupName: String)
 
 data class Overview(val posts: Int, val comments: Int, val attachments: Int, val visits: Int, val recent: List<PostItem>)
 
@@ -45,7 +55,23 @@ open class ApiException(message: String, val code: Int = 0) : Exception(message)
 /** Session is gone (401 / redirect to login). UI must clear the saved
  *  session and return to the login screen instead of showing red text
  *  on the home page. Network errors never raise this. */
-class AuthExpiredException : ApiException("登录已过期，请重新登录")
+class AuthExpiredException(val siteUrl: String? = null) :
+    ApiException("登录已过期，请重新登录")
+
+/** Publish kept failing with a server 5xx even after re-saving the head
+ *  content: the draft snapshot itself is likely inconsistent. Carries
+ *  everything needed for the user-confirmed rebuild path (create a fresh
+ *  post from the same title/body/taxonomy and publish it; the old draft
+ *  is kept, never deleted). */
+data class RebuildCandidate(
+    val oldName: String, val title: String, val slug: String,
+    val categories: List<String>, val tags: List<String>,
+    val raw: String, val content: String, val rawType: String,
+    val settings: PostSettings
+)
+class PublishNeedsRebuildException(val candidate: RebuildCandidate, cause: ApiException) :
+    ApiException("这篇草稿在服务器上可能已损坏，普通发布一直被服务器拒绝（${cause.code}）。" +
+        "可以重建发布：用相同标题、正文、分类和标签新建一篇发布，旧草稿会保留不删。", cause.code)
 
 /** Article settings mirroring the Halo console: cover, excerpt, pinned,
  *  allow-comment and visibility, alongside slug/categories/tags. */
@@ -75,6 +101,34 @@ data class PostSettings(
 
 object HaloApi {
     private const val UA = "Mozilla/5.0 (Linux; Android 14) HaloAdmin/0.1"
+
+    // ---- Diagnostic log (v0.2.9 sync fix) ----
+    // Publish failed for six versions without evidence: screenshots only
+    // showed the pill. Every request now records method/path/status and
+    // a short server-body summary (never cookies/passwords) so a failure
+    // can be viewed/copied from the pill and diagnosed from facts.
+    private val diagLines = java.util.Collections.synchronizedList(mutableListOf<String>())
+    /** Opt-in only (设置 -> 诊断日志, default off). When off, nothing
+     *  new is recorded. Logs never contain passwords/cookies/tokens:
+     *  only method, path, status, duration and a redacted body summary. */
+    @Volatile var diagEnabled: Boolean = false
+    fun clearDiag() { synchronized(diagLines) { diagLines.clear() } }
+    private fun redact(text: String): String = text
+        .replace(Regex("(?i)(password|cookie|token|authorization|_csrf|remember-me)[^,;\\s\"]*"), "$1=***")
+        .replace(Regex("7656119\\d{10}"), "***")
+    fun diag(message: String) {
+        if (!diagEnabled) return
+        val message = redact(message)
+        val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA)
+            .format(java.util.Date())
+        synchronized(diagLines) {
+            diagLines.add("$time $message")
+            while (diagLines.size > 200) diagLines.removeAt(0)
+        }
+    }
+    fun diagText(): String = synchronized(diagLines) {
+        if (diagLines.isEmpty()) "暂无诊断日志（先在更多里打开诊断日志开关，再操作一次）" else diagLines.joinToString("\n")
+    }
 
     fun normalize(raw: String): String {
         var s = raw.trim().trimEnd('/')
@@ -114,6 +168,58 @@ object HaloApi {
     private val latestCookies = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val execLock = java.util.concurrent.locks.ReentrantLock()
     @Volatile var onCookieUpdated: ((origin: String, cookie: String) -> Unit)? = null
+    /** Supplies saved credential for auto re-login (null = not enabled /
+     *  none saved). Set by MainActivity from Store; never logged. */
+    @Volatile var credentialProvider: ((origin: String) -> Pair<String, String>?)? = null
+    private val recovering = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    /** Session-expiry recovery (老大: 登录过期自动重登):
+     *  1) remember-me silent renewal: drop SESSION, keep remember-me +
+     *     device_id, probe an authenticated endpoint; Spring auto-login
+     *     issues a fresh SESSION (merged+persisted by exec).
+     *  2) if that fails and the user enabled 自动重登 with a saved
+     *     credential, RSA form login to restore the session.
+     *  Returns true when the caller should retry the original request. */
+    fun recoverSession(origin: String): Boolean {
+        if (!recovering.add(origin)) return false
+        try {
+            diag("登录过期，尝试自动恢复会话")
+            val cookie = latestCookies[origin] ?: ""
+            val noSession = cookie.split(";").map { it.trim() }
+                .filter { it.isNotBlank() && !it.startsWith("SESSION=") }
+                .joinToString("; ")
+            if (noSession.contains("remember-me=")) {
+                latestCookies[origin] = noSession
+                try {
+                    val probe = exec(reqBuilder(
+                        "$origin/apis/api.console.halo.run/v1alpha1/posts?page=1&size=1",
+                        noSession).build())
+                    if (probe.code == 200) {
+                        diag("remember-me 静默续期成功")
+                        return true
+                    }
+                    diag("remember-me 续期失败（${probe.code}）")
+                } catch (e: Exception) {
+                    diag("remember-me 续期异常 ${e.javaClass.simpleName}")
+                }
+            }
+            val cred = try { credentialProvider?.invoke(origin) } catch (e: Exception) { null }
+            if (cred != null) {
+                return try {
+                    val fresh = loginSync(origin, cred.first, cred.second)
+                    latestCookies[origin] = fresh
+                    try { onCookieUpdated?.invoke(origin, fresh) } catch (e: Exception) {}
+                    diag("自动重登成功")
+                    true
+                } catch (e: Exception) {
+                    diag("自动重登失败：${e.message}")
+                    false
+                }
+            }
+            diag("无可用凭据，回到登录页")
+            return false
+        } finally { recovering.remove(origin) }
+    }
 
     private fun originOf(url: String): String = try {
         val u = URL(url)
@@ -126,6 +232,11 @@ object HaloApi {
     }
 
     fun forgetCookie(base: String) { latestCookies.remove(originOf(base)) }
+
+    /** Freshest session cookie for a site (for the in-app web preview,
+     *  which needs the login session to render a draft). */
+    fun currentCookie(base: String, fallback: String): String =
+        latestCookies[originOf(base)] ?: fallback
 
     private fun mergeSetCookies(origin: String, headers: okhttp3.Headers) {
         val setCookies = headers.values("Set-Cookie")
@@ -162,11 +273,26 @@ object HaloApi {
             // Always send the freshest known cookie, not a stale snapshot
             // captured when a screen was composed.
             val fresh = latestCookies[origin]
-            val finalReq = if (fresh != null && req.header("Cookie") != null)
-                req.newBuilder().header("Cookie", fresh).build() else req
-            val resp = client.newCall(finalReq).execute().use { r ->
-                Resp(r.code, r.body?.string() ?: "", r.headers)
+            val finalReq = if (fresh != null && req.header("Cookie") != null) {
+                val b = req.newBuilder().header("Cookie", fresh)
+                // XSRF must follow the rotated cookie, not the snapshot
+                // captured when the screen composed (stale token -> 403
+                // that looks like "logged in but cannot publish").
+                xsrf(fresh)?.let { b.header("X-XSRF-TOKEN", it) }
+                b.build()
+            } else req
+            val startedAt = System.currentTimeMillis()
+            val resp = try {
+                client.newCall(finalReq).execute().use { r ->
+                    Resp(r.code, r.body?.string() ?: "", r.headers)
+                }
+            } catch (e: IOException) {
+                diag("${finalReq.method} ${finalReq.url.encodedPath} 网络异常 ${e.javaClass.simpleName}: ${e.message} (${System.currentTimeMillis() - startedAt}ms)")
+                throw e
             }
+            diag("${finalReq.method} ${finalReq.url.encodedPath} -> ${resp.code} (${System.currentTimeMillis() - startedAt}ms)" +
+                if (resp.code !in 200..299)
+                    " " + resp.body.replace(Regex("\\s+"), " ").take(240) else "")
             if (finalReq.header("Cookie") != null) mergeSetCookies(origin, resp.headers)
             return resp
         } finally { execLock.unlock() }
@@ -182,10 +308,10 @@ object HaloApi {
 
     /** True only for a genuinely dead session: 401, or a redirect to the
      *  login page. 403 stays a server refusal, network errors stay network. */
-    private fun checkAuth(c: Resp) {
+    private fun checkAuth(c: Resp, url: String? = null) {
         val location = c.headers["Location"] ?: ""
         if (c.code == 401 || (c.code in 300..399 && location.contains("/login")))
-            throw AuthExpiredException()
+            throw AuthExpiredException(url?.let { originOf(it) })
     }
 
     /** Fetch site title + favicon URL from homepage; validates it looks like a Halo site. */
@@ -224,7 +350,10 @@ object HaloApi {
     /** Form login: GET /login for CSRF + RSA public key + cookies, POST
      *  RSA-encrypted credentials. Returns session cookie header value.
      *  Password is used once, never stored. */
-    suspend fun login(base: String, username: String, password: String): String = withContext(Dispatchers.IO) {
+    suspend fun login(base: String, username: String, password: String): String =
+        withContext(Dispatchers.IO) { loginSync(base, username, password) }
+
+    private fun loginSync(base: String, username: String, password: String): String {
         val get = exec(reqBuilder("$base/login", accept = "text/html").build())
         val html = get.body
         if (get.code != 200) throw ApiException("登录页打不开（${get.code}）")
@@ -249,7 +378,7 @@ object HaloApi {
         val respBody = post.body
         collect(post)
         val location = post.headers["Location"] ?: ""
-        when {
+        return when {
             location.contains("error=invalid-credential") -> throw ApiException("用户名或密码不正确")
             location.contains("error") -> throw ApiException("登录失败，请稍后重试")
             post.code == 401 -> throw ApiException(
@@ -265,12 +394,16 @@ object HaloApi {
         // Reads retry transient network failures too (proxy/VPN drops):
         // a single dropped GET must not surface as 连不上博客.
         var lastError: Exception? = null
+        var recovered = false
         repeat(3) { attempt ->
             try {
                 val c = exec(reqBuilder(url, cookie).build())
-                checkAuth(c)
-                if (c.code != 200) throw ApiException("请求失败（${c.code}）")
+                checkAuth(c, url)
+                if (c.code != 200) throw ApiException("请求失败（${c.code}）", c.code)
                 return JSONObject(c.body)
+            } catch (e: AuthExpiredException) {
+                if (!recovered && cookie != null && recoverSession(originOf(url)))
+                    recovered = true else throw e
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 2) Thread.sleep(600L * (attempt + 1))
@@ -302,7 +435,11 @@ object HaloApi {
                 excerpt = status.optString("excerpt"),
                 visits = stats.optInt("visit"),
                 comments = stats.optInt("comment"),
-                categories = strList("categories"), tags = strList("tags")
+                categories = strList("categories"), tags = strList("tags"),
+                deleted = spec.optBoolean("deleted"),
+                visible = spec.optString("visible", "PUBLIC").ifBlank { "PUBLIC" },
+                hasUnpublishedChanges = spec.optString("releaseSnapshot").isNotBlank() &&
+                    spec.optString("headSnapshot") != spec.optString("releaseSnapshot")
             )
         }
     }
@@ -321,7 +458,7 @@ object HaloApi {
     suspend fun overview(base: String, cookie: String): Overview = withContext(Dispatchers.IO) {
         val (postTotal, recent) = posts(base, cookie, 1, 5)
         val comments = totalOf("$base/apis/api.console.halo.run/v1alpha1/comments?page=1&size=1", cookie)
-        val attachments = totalOf("$base/apis/api.console.halo.run/v1alpha1/attachments?page=1&size=1", cookie)
+        val attachments = totalOf("$base/apis/storage.halo.run/v1alpha1/attachments?page=1&size=1", cookie)
         val visits = try {
             val pub = getJson("$base/apis/api.content.halo.run/v1alpha1/posts?page=1&size=50", null)
             parsePosts(pub).sumOf { it.visits }
@@ -340,9 +477,9 @@ object HaloApi {
         // Never leak coroutine internals to the user (v0.2.5 screenshot:
         // "The coroutine was canceled because it left the composition").
         is CancellationException -> "操作被中断，草稿已保留，点重试"
+        is AuthExpiredException -> "登录已过期，正在回到登录页"
         is ApiException -> e.message ?: "操作失败"
         is SocketTimeoutException -> "网络超时，草稿已保留，点重试"
-        is AuthExpiredException -> "登录已过期，正在回到登录页"
         is SocketException -> "网络连接中断，草稿已保留；开着代理的话换个节点或关掉再点重试"
         is UnknownHostException -> "连不上博客：检查网络，或关掉/换个代理节点后重试"
         is SSLException -> "安全连接失败，请检查网络后重试"
@@ -381,9 +518,13 @@ object HaloApi {
         // attempt after a lost response is rejected by the server instead
         // of creating a second article.
         var lastError: Exception? = null
+        var recovered = false
         repeat(3) { attempt ->
             try {
                 return requestJsonOnce(method, url, cookie, body)
+            } catch (e: AuthExpiredException) {
+                if (!recovered && recoverSession(originOf(url)))
+                    recovered = true else throw e
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 2) Thread.sleep(600L * (attempt + 1))
@@ -404,7 +545,7 @@ object HaloApi {
         }
         val c = exec(builder.build())
         val text = c.body
-        checkAuth(c)
+        checkAuth(c, url)
         if (c.code !in 200..299) {
             val detail = try {
                 val o = JSONObject(text)
@@ -421,7 +562,7 @@ object HaloApi {
 
     private fun getJsonArray(url: String, cookie: String): JSONArray {
         val c = exec(reqBuilder(url, cookie).build())
-        checkAuth(c)
+        checkAuth(c, url)
         if (c.code != 200) throw ApiException("请求失败（${c.code}）")
         return JSONArray(c.body)
     }
@@ -496,11 +637,13 @@ object HaloApi {
         }
 
     /** Full post + head content for editing. */
-    suspend fun postDetail(base: String, cookie: String, item: PostItem): PostDetail =
+    suspend fun postDetail(base: String, cookie: String, item: PostItem,
+                           requirePostJson: Boolean = false): PostDetail =
         withContext(Dispatchers.IO) {
             val postJson = try {
                 getJson("$base/apis/content.halo.run/v1alpha1/posts/${item.name}", cookie)
-            } catch (e: Exception) { null }
+            } catch (e: AuthExpiredException) { throw e }
+            catch (e: Exception) { if (requirePostJson) throw e else null }
             val head = getJson(
                 "$base/apis/api.console.halo.run/v1alpha1/posts/${item.name}/head-content", cookie)
             val contentObj = head.optJSONObject("content") ?: head
@@ -524,7 +667,8 @@ object HaloApi {
                 tags = specList("tags") ?: item.tags,
                 raw = contentObj.optString("raw"), content = contentObj.optString("content"),
                 rawType = contentObj.optString("rawType", "html"),
-                postJson = postJson
+                postJson = postJson,
+                deleted = spec?.optBoolean("deleted") ?: item.deleted
             )
         }
 
@@ -546,7 +690,18 @@ object HaloApi {
         if (slug.isNotBlank() || spec.optString("slug").isBlank()) spec.put("slug", slug)
         if (!spec.has("template")) spec.put("template", "")
         if (!spec.has("cover")) spec.put("cover", "")
-        if (!spec.has("deleted")) spec.put("deleted", false)
+        // Saving/publishing from the app means "this article should
+        // exist on the server": always clear the recycle-bin flag.
+        // Root cause of the multi-version publish failure: the
+        // article was in the server recycle bin (spec.deleted=true,
+        // verified via MCP recycled list) and publish kept 500ing
+        // while the payload preserved deleted=true.
+        spec.put("deleted", false)
+        // A recycled post may carry publish=true from failed publish
+        // attempts; restoring it as-is would auto-publish via the
+        // reconciler (locally verified). Sync/restore lands as a
+        // server DRAFT; the user publishes explicitly.
+        if (detail?.deleted == true) spec.put("publish", false)
         if (!spec.has("pinned")) spec.put("pinned", false)
         if (!spec.has("allowComment")) spec.put("allowComment", true)
         if (!spec.has("visible")) spec.put("visible", "PUBLIC")
@@ -627,70 +782,283 @@ object HaloApi {
 
     suspend fun publishPost(base: String, cookie: String, name: String) {
         withContext(Dispatchers.IO) {
-            if (postPhase(base, cookie, name) == "PUBLISHED") return@withContext
+            // NEVER early-return on PUBLISHED: editing a published post
+            // saves a new head, phase stays PUBLISHED, and the old code
+            // returned here so release/excerpt/预览 stayed on the old
+            // version forever (老大:「我已经点过了发布」摘要还是旧版).
+            // Recycle-bin check: publishing a deleted post 500s forever
+            // (the 测试 article sat in the recycle bin for six versions).
+            // Restore it first by re-saving with deleted=false.
+            val existing = try {
+                postDetail(base, cookie,
+                    PostItem(name, "", "", "DRAFT", "", "", 0, 0),
+                    requirePostJson = true)
+            } catch (e: AuthExpiredException) { throw e }
+            catch (e: ApiException) {
+                if (e.code == 404) throw ApiException(
+                    "服务器上找不到这篇文章（可能已被彻底删除），本地内容还在，点重试会重新同步创建", 404)
+                null
+            } catch (e: Exception) { null }
+            if (existing != null && existing.deleted) {
+                diag("publish $name: 文章在回收站，先恢复再发布")
+                savePost(base, cookie, existing, existing.title, existing.slug,
+                    existing.categories, existing.tags, existing.raw,
+                    existing.content, existing.rawType,
+                    PostSettings.fromPostJson(existing.postJson))
+                diag("publish $name: 已从回收站恢复")
+            }
             try {
                 requestJson("PUT",
                     "$base/apis/api.console.halo.run/v1alpha1/posts/$name/publish", cookie, null)
             } catch (e: AuthExpiredException) { throw e }
             catch (e: ApiException) {
-                // Server-side publish can 500 on a stale/inconsistent draft
-                // snapshot (observed repeatedly for one article while fresh
-                // posts publish fine). Re-save the current head content with
-                // a freshly fetched post object, then publish once more.
-                if (postPhase(base, cookie, name) == "PUBLISHED") return@withContext
-                val stub = PostItem(name, "", "", "DRAFT", "", "", 0, 0)
-                val detail = postDetail(base, cookie, stub)
-                savePost(base, cookie, detail, detail.title, detail.slug,
-                    detail.categories, detail.tags, detail.raw, detail.content,
-                    detail.rawType, PostSettings.fromPostJson(detail.postJson))
-                requestJson("PUT",
-                    "$base/apis/api.console.halo.run/v1alpha1/posts/$name/publish", cookie, null)
+                // Only a server 5xx gets the re-save fallback (stale /
+                // inconsistent draft snapshot). 4xx and network errors
+                // surface as-is; re-saving would mask the real error.
+                if (e.code !in 500..599) throw e
+                val detail = try {
+                    postDetail(base, cookie,
+                        PostItem(name, "", "", "DRAFT", "", "", 0, 0),
+                        requirePostJson = true)
+                } catch (fetch: AuthExpiredException) { throw fetch }
+                catch (fetch: Exception) {
+                    // Cannot read the article back: abort the fallback and
+                    // keep the original publish error, never re-save
+                    // guessed/empty data over the article.
+                    throw e
+                }
+                if (detail.postJson == null || detail.title.isBlank()) throw e
+                try {
+                    savePost(base, cookie, detail, detail.title, detail.slug,
+                        detail.categories, detail.tags, detail.raw, detail.content,
+                        detail.rawType, PostSettings.fromPostJson(detail.postJson))
+                    requestJson("PUT",
+                        "$base/apis/api.console.halo.run/v1alpha1/posts/$name/publish", cookie, null)
+                } catch (retry: AuthExpiredException) { throw retry }
+                catch (retry: ApiException) {
+                    if (retry.code in 500..599) {
+                        // Still 5xx after a clean re-save: the draft itself
+                        // is likely damaged. Offer the rebuild path with
+                        // the freshly read content; old draft stays put.
+                        throw PublishNeedsRebuildException(
+                            RebuildCandidate(name, detail.title, detail.slug,
+                                detail.categories, detail.tags, detail.raw,
+                                detail.content, detail.rawType,
+                                PostSettings.fromPostJson(detail.postJson)), retry)
+                    }
+                    throw retry
+                }
             }
-            // Phase flips asynchronously (reconciler): poll briefly
-            // instead of judging by the first read.
+            // Confirm the RELEASE actually moved to the latest head
+            // (phase alone stays PUBLISHED for edited posts and proved
+            // nothing). Poll head==release; retry publish once if the
+            // reconciler has not picked it up.
+            suspend fun releaseCurrent(): Boolean = try {
+                val spec = getJson(
+                    "$base/apis/content.halo.run/v1alpha1/posts/$name", cookie)
+                    .optJSONObject("spec")
+                val head = spec?.optString("headSnapshot") ?: ""
+                val release = spec?.optString("releaseSnapshot") ?: ""
+                head.isNotBlank() && head == release &&
+                    postPhase(base, cookie, name) == "PUBLISHED"
+            } catch (e: AuthExpiredException) { throw e }
+            catch (e: Exception) { false }
             var confirmed = false
-            repeat(10) {
-                if (postPhase(base, cookie, name) == "PUBLISHED") { confirmed = true; return@repeat }
-                Thread.sleep(500)
+            for (round in 0..1) {
+                repeat(10) {
+                    if (releaseCurrent()) { confirmed = true; return@repeat }
+                    Thread.sleep(500)
+                }
+                if (confirmed) break
+                if (round == 0) {
+                    diag("publish $name: release 未跟上 head，重发 publish")
+                    requestJson("PUT",
+                        "$base/apis/api.console.halo.run/v1alpha1/posts/$name/publish",
+                        cookie, null)
+                }
             }
-            if (!confirmed && postPhase(base, cookie, name) != "PUBLISHED")
-                throw ApiException("服务器没有确认发布成功，草稿已保留，点重试")
+            if (!confirmed)
+                throw ApiException("服务器没有确认发布到最新版本，草稿已保留，点重试")
         }
     }
+
+    /** User-confirmed repair for a damaged draft: create a fresh post
+     *  from the same title/body/categories/tags and publish it. The old
+     *  draft is kept untouched. Slug collisions get a dated suffix.
+     *  Returns the new post's metadata.name. */
+    suspend fun rebuildPublish(base: String, cookie: String,
+                               candidate: RebuildCandidate): String =
+        withContext(Dispatchers.IO) {
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.CHINA)
+                .format(java.util.Date())
+            // Server does NOT reject duplicate slugs (locally verified:
+            // two PUBLISHED posts can share one), so the rebuild must
+            // dedupe itself: old draft keeps its slug, rebuilt post gets
+            // a dated suffix.
+            val slugs = if (candidate.slug.isBlank()) listOf("post-$stamp")
+                else listOf("${candidate.slug}-rebuilt-$stamp")
+            var lastError: ApiException? = null
+            for (slug in slugs) {
+                try {
+                    val newName = savePost(base, cookie, null, candidate.title, slug,
+                        candidate.categories, candidate.tags, candidate.raw,
+                        candidate.content, candidate.rawType, candidate.settings)
+                    publishPost(base, cookie, newName)
+                    return@withContext newName
+                } catch (e: AuthExpiredException) { throw e }
+                catch (e: ApiException) { lastError = e }
+            }
+            throw lastError ?: ApiException("重建发布失败，旧草稿已保留，点重试")
+        }
 
     suspend fun unpublishPost(base: String, cookie: String, name: String) {
         withContext(Dispatchers.IO) {
             requestJson("PUT",
                 "$base/apis/api.console.halo.run/v1alpha1/posts/$name/unpublish", cookie, null)
+            // Response phase lags (still PUBLISHED); poll until DRAFT.
+            repeat(10) {
+                if (postPhase(base, cookie, name) == "DRAFT") return@withContext
+                Thread.sleep(500)
+            }
         }
     }
 
     suspend fun deletePost(base: String, cookie: String, name: String) {
         withContext(Dispatchers.IO) {
-            requestJson("DELETE",
-                "$base/apis/content.halo.run/v1alpha1/posts/$name", cookie, null)
+            // PUT recycle moves to the recycle bin. DELETE on the
+            // extension API is PERMANENT (locally verified: gone in
+            // ~2s), which is not what 清除草稿 should do.
+            try {
+                requestJson("PUT",
+                    "$base/apis/api.console.halo.run/v1alpha1/posts/$name/recycle",
+                    cookie, null)
+            } catch (e: ApiException) {
+                if (e.code != 404) throw e // already gone = deleted
+            }
         }
     }
 
-    /** Upload an image to Halo attachments; returns its permalink path/URL. */
+    /** Change only spec.visible, preserving the server's current
+     *  title/content/settings (editor top bar + long-press menu). */
+    suspend fun setPostVisibility(base: String, cookie: String,
+                                  item: PostItem, visible: String) {
+        val detail = postDetail(base, cookie, item, requirePostJson = true)
+        savePost(base, cookie, detail, detail.title, detail.slug,
+            detail.categories, detail.tags, detail.raw, detail.content,
+            detail.rawType,
+            PostSettings.fromPostJson(detail.postJson).copy(visible = visible))
+        diag("visibility: ${item.name} -> $visible")
+    }
+
+    /** Attachment groups (文件夹) for upload picker + 附件 Tab. */
+    suspend fun attachmentGroups(base: String, cookie: String): List<AttachmentGroup> =
+        withContext(Dispatchers.IO) {
+            val items = getJson("$base/apis/storage.halo.run/v1alpha1/groups?page=1&size=100", cookie)
+                .optJSONArray("items") ?: JSONArray()
+            (0 until items.length()).mapNotNull { i ->
+                val o = items.optJSONObject(i) ?: return@mapNotNull null
+                val name = o.optJSONObject("metadata")?.optString("name") ?: ""
+                val display = o.optJSONObject("spec")?.optString("displayName") ?: ""
+                if (name.isBlank()) null else AttachmentGroup(name, display.ifBlank { name })
+            }
+        }
+
+    suspend fun createAttachmentGroup(base: String, cookie: String,
+                                      displayName: String): AttachmentGroup =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("apiVersion", "storage.halo.run/v1alpha1")
+                .put("kind", "Group")
+                .put("metadata", JSONObject().put("generateName", "group-"))
+                .put("spec", JSONObject().put("displayName", displayName).put("priority", 0))
+            val o = requestJson("POST",
+                "$base/apis/storage.halo.run/v1alpha1/groups", cookie, body)
+            AttachmentGroup(
+                o.optJSONObject("metadata")?.optString("name") ?: "",
+                o.optJSONObject("spec")?.optString("displayName") ?: displayName)
+        }
+
+    /** Default storage policy name; upload requires policyName. */
+    suspend fun defaultPolicyName(base: String, cookie: String): String? =
+        withContext(Dispatchers.IO) {
+            val items = getJson("$base/apis/storage.halo.run/v1alpha1/policies?page=1&size=100", cookie)
+                .optJSONArray("items") ?: JSONArray()
+            var first: String? = null
+            for (i in 0 until items.length()) {
+                val o = items.optJSONObject(i) ?: continue
+                val meta = o.optJSONObject("metadata") ?: continue
+                val name = meta.optString("name")
+                if (first == null && name.isNotBlank()) first = name
+                val ann = meta.optJSONObject("annotations")
+                if (ann?.optString("storage.halo.run/is-default-policy") == "true")
+                    return@withContext name
+            }
+            first
+        }
+
+    suspend fun listAttachments(base: String, cookie: String): List<AttachmentItem> =
+        withContext(Dispatchers.IO) {
+            val items = getJson(
+                "$base/apis/storage.halo.run/v1alpha1/attachments?page=1&size=100" +
+                "&sort=metadata.creationTimestamp,desc", cookie)
+                .optJSONArray("items") ?: JSONArray()
+            (0 until items.length()).mapNotNull { i ->
+                val o = items.optJSONObject(i) ?: return@mapNotNull null
+                val spec = o.optJSONObject("spec") ?: JSONObject()
+                val permalink = o.optJSONObject("status")?.optString("permalink") ?: ""
+                AttachmentItem(
+                    o.optJSONObject("metadata")?.optString("name") ?: "",
+                    spec.optString("displayName"),
+                    if (permalink.startsWith("http") || permalink.isBlank()) permalink
+                    else base + permalink,
+                    spec.optString("mediaType"), spec.optLong("size"),
+                    spec.optString("groupName"))
+            }
+        }
+
+    suspend fun renameAttachment(base: String, cookie: String,
+                                 name: String, displayName: String) {
+        withContext(Dispatchers.IO) {
+            val url = "$base/apis/storage.halo.run/v1alpha1/attachments/$name"
+            val o = getJson(url, cookie)
+            o.optJSONObject("spec")?.put("displayName", displayName)
+            requestJson("PUT", url, cookie, o)
+        }
+    }
+
+    /** Upload an image to Halo attachments; returns its permalink.
+     *  真机 404 根因: endpoint group is console.api.storage.halo.run,
+     *  not api.console.halo.run, and policyName is required. */
     suspend fun uploadImage(
-        base: String, cookie: String, fileName: String, mime: String, bytes: ByteArray
+        base: String, cookie: String, fileName: String, mime: String,
+        bytes: ByteArray, groupName: String? = null
     ): String = withContext(Dispatchers.IO) {
+        val policy = defaultPolicyName(base, cookie)
         val boundary = "----HaloAdmin" + System.currentTimeMillis()
+        fun field(name: String, value: String) =
+            ("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+                .toByteArray(Charsets.UTF_8)
         val payload = java.io.ByteArrayOutputStream().apply {
+            if (!policy.isNullOrBlank()) write(field("policyName", policy))
+            if (!groupName.isNullOrBlank()) write(field("groupName", groupName))
             write(("--$boundary\r\n" +
                 "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
                 "Content-Type: $mime\r\n\r\n").toByteArray(Charsets.UTF_8))
             write(bytes)
             write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
         }.toByteArray()
-        val builder = reqBuilder("$base/apis/api.console.halo.run/v1alpha1/attachments/-/upload", cookie)
+        val builder = reqBuilder(
+            "$base/apis/console.api.storage.halo.run/v1alpha1/attachments/-/upload", cookie)
         xsrf(cookie)?.let { builder.header("X-XSRF-TOKEN", it) }
         val c = exec(builder.post(payload.toRequestBody(
             "multipart/form-data; boundary=$boundary".toMediaType())).build())
         val text = c.body
-        checkAuth(c)
-        if (c.code !in 200..299) throw ApiException("图片上传失败（${c.code}）")
+        checkAuth(c, base)
+        if (c.code !in 200..299) {
+            val detail = try { JSONObject(text).optString("detail") } catch (e: Exception) { "" }
+            throw ApiException("图片上传失败（${c.code}）" +
+                if (detail.isBlank()) "" else "：$detail", c.code)
+        }
         val o = JSONObject(text)
         val permalink = o.optJSONObject("status")?.optString("permalink") ?: ""
         if (permalink.isBlank()) throw ApiException("图片上传成功但未返回地址")

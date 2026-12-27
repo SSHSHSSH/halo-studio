@@ -36,6 +36,11 @@ data class PostVersion(
 fun versionKey(postName: String?, draftId: String): String =
     postName?.let { "post:$it" } ?: "draft:$draftId"
 
+val DEFAULT_TOOLBAR_TOOLS: Set<String> = setOf(
+    "preview", "history", "settings", "visibility",
+    "heading", "bold", "italic", "underline", "strike",
+    "lists", "quote", "code", "link", "image", "undo")
+
 class Store(context: Context) {
     private val prefs = context.getSharedPreferences("halo_admin", Context.MODE_PRIVATE)
 
@@ -44,9 +49,35 @@ class Store(context: Context) {
         set(v) = prefs.edit().putBoolean("fingerprint", v).apply()
 
     /** Liquid glass intensity for the floating tab bar: 0 none, 1 standard, 2 extreme. */
+    /** Diagnostic log toggle (default off, user opt-in). */
+    var diagEnabled: Boolean
+        get() = prefs.getBoolean("diag_enabled", false)
+        set(v) = prefs.edit().putBoolean("diag_enabled", v).apply()
+
     var glassLevel: Int
         get() = prefs.getInt("glass_level", 1)
         set(v) = prefs.edit().putInt("glass_level", v.coerceIn(0, 2)).apply()
+
+    /** Editor toolbar customization (老大: 工具栏可设置展示哪些工具):
+     *  ids of visible tools, persisted. Default = everything shown. */
+    fun toolbarTools(): Set<String> =
+        prefs.getString("toolbar_tools", null)
+            ?.split(",")?.filter { it.isNotBlank() }?.toSet()
+            ?: DEFAULT_TOOLBAR_TOOLS
+    fun saveToolbarTools(tools: Set<String>) =
+        prefs.edit().putString("toolbar_tools", tools.joinToString(",")).apply()
+
+    /** Article preview mode: "native" (MD 原生预览) or "web" (网页后端同款). */
+    var previewMode: String
+        get() = prefs.getString("preview_mode", "native") ?: "native"
+        set(v) = prefs.edit().putString("preview_mode", v).apply()
+
+    /** Home dashboard lower section (老大: 仪表盘可以选快捷访问或者
+     *  最近文章, 在设置里设置): "recent" or "quick", persisted. */
+    var dashboardSection: String
+        get() = prefs.getString("dashboard_section", "recent") ?: "recent"
+        set(v) = prefs.edit().putString("dashboard_section",
+            if (v == "quick") "quick" else "recent").apply()
 
     var currentSiteUrl: String?
         get() = prefs.getString("current_site", null)
@@ -75,7 +106,8 @@ class Store(context: Context) {
         prefs.edit().putString("sites", arr.toString()).remove("session_" + url.hashCode()).apply()
     }
 
-    // Session cookie encrypted with Android Keystore AES-GCM. Password is never stored.
+    // Session cookie encrypted with Android Keystore AES-GCM. Password only
+    // stored (same encryption) when user enables 自动重登, see below.
     fun saveSession(siteUrl: String, cookie: String) {
         prefs.edit().putString("session_" + siteUrl.hashCode(), encrypt(cookie)).apply()
     }
@@ -88,6 +120,24 @@ class Store(context: Context) {
 
     fun clearSession(siteUrl: String) =
         prefs.edit().remove("session_" + siteUrl.hashCode()).apply()
+
+    /** Auto re-login on session expiry (老大定版): default OFF; only
+     *  when the user turns it on and enters the password is the
+     *  credential kept, Keystore AES-GCM encrypted like the session. */
+    var autoReloginEnabled: Boolean
+        get() = prefs.getBoolean("auto_relogin", false)
+        set(v) = prefs.edit().putBoolean("auto_relogin", v).apply()
+
+    fun saveCredential(siteUrl: String, username: String, password: String) {
+        prefs.edit().putString("cred_" + siteUrl.hashCode(),
+            encrypt(username + "\n" + password)).apply()
+    }
+    fun credential(siteUrl: String): Pair<String, String>? =
+        prefs.getString("cred_" + siteUrl.hashCode(), null)?.let { decrypt(it) }
+            ?.let { val i = it.indexOf('\n')
+                if (i > 0) it.substring(0, i) to it.substring(i + 1) else null }
+    fun clearCredential(siteUrl: String) =
+        prefs.edit().remove("cred_" + siteUrl.hashCode()).apply()
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -158,6 +208,44 @@ class Store(context: Context) {
     }
 
     fun deleteDraft(id: String) = writeDrafts(draftsAll().filter { it.id != id })
+
+    /** Delete-sync: remove every local copy bound to a server post. */
+    fun deleteDraftsForPost(siteUrl: String, postName: String) =
+        writeDrafts(draftsAll().filterNot { it.siteUrl == siteUrl && it.postName == postName })
+
+    fun hasLocalContent(siteUrl: String, postName: String): Boolean =
+        draftsAll().any { it.siteUrl == siteUrl && it.postName == postName } ||
+            versions(siteUrl, "post:$postName").isNotEmpty()
+
+    // Offline delete queue: server post names deleted locally while
+    // offline; processed on next list load when back online.
+    fun pendingDeletes(siteUrl: String): List<String> {
+        val raw = prefs.getString("pending_deletes", null) ?: return emptyList()
+        val arr = JSONArray(raw)
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            if (o.optString("siteUrl") == siteUrl) o.optString("postName").ifBlank { null } else null
+        }
+    }
+    fun queueDelete(siteUrl: String, postName: String) {
+        val raw = prefs.getString("pending_deletes", null)
+        val arr = if (raw == null) JSONArray() else JSONArray(raw)
+        val exists = (0 until arr.length()).any { i ->
+            val o = arr.optJSONObject(i)
+            o?.optString("siteUrl") == siteUrl && o.optString("postName") == postName
+        }
+        if (!exists) arr.put(JSONObject().put("siteUrl", siteUrl).put("postName", postName))
+        prefs.edit().putString("pending_deletes", arr.toString()).apply()
+    }
+    fun clearPendingDelete(siteUrl: String, postName: String) {
+        val raw = prefs.getString("pending_deletes", null) ?: return
+        val arr = JSONArray(raw); val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (!(o.optString("siteUrl") == siteUrl && o.optString("postName") == postName)) out.put(o)
+        }
+        prefs.edit().putString("pending_deletes", out.toString()).apply()
+    }
 
     private fun draftsAll(): List<LocalDraft> {
         val raw = prefs.getString("drafts", null) ?: return emptyList()
