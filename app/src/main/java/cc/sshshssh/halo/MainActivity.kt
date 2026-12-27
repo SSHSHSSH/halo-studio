@@ -428,7 +428,11 @@ fun App(store: Store, activity: MainActivity) {
                     dashboardSection = dashboardSection,
                     onDashboardSection = { dashboardSection = it; store.dashboardSection = it },
                     onOpenPages = { overlay = "pages" },
-                    onOpenTaxonomy = { overlay = "taxonomy" })
+                    onOpenTaxonomy = { overlay = "taxonomy" },
+                    onOpenThemes = { overlay = "themes" },
+                    onOpenPlugins = { overlay = "plugins" },
+                    onOpenSystem = { overlay = "system" },
+                    onOpenProfile = { overlay = "profile" })
                 }
                 }
             }
@@ -490,6 +494,30 @@ fun App(store: Store, activity: MainActivity) {
         }
         if (overlay == "taxonomy") {
             TaxonomyScreen(site, cookie!!, glassLevel,
+                onBack = { overlay = null },
+                onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                onNotice = { notice = it })
+        }
+        if (overlay == "themes") {
+            ThemesScreen(site, cookie!!, glassLevel,
+                onBack = { overlay = null },
+                onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                onNotice = { notice = it })
+        }
+        if (overlay == "plugins") {
+            PluginsScreen(site, cookie!!, glassLevel,
+                onBack = { overlay = null },
+                onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                onNotice = { notice = it })
+        }
+        if (overlay == "system") {
+            SystemSettingsScreen(site, cookie!!, glassLevel,
+                onBack = { overlay = null },
+                onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
+                onNotice = { notice = it })
+        }
+        if (overlay == "profile") {
+            ProfileScreen(site, cookie!!, glassLevel,
                 onBack = { overlay = null },
                 onAuthExpired = { expired -> onAuthExpired(expired ?: site.url) },
                 onNotice = { notice = it })
@@ -1852,7 +1880,9 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
     onGlassLevel: (Int) -> Unit, onLogout: () -> Unit, onSwitchSite: () -> Unit,
     dashboardSection: String = "recent",
     onDashboardSection: (String) -> Unit = {},
-    onOpenPages: () -> Unit = {}, onOpenTaxonomy: () -> Unit = {}) {
+    onOpenPages: () -> Unit = {}, onOpenTaxonomy: () -> Unit = {},
+    onOpenThemes: () -> Unit = {}, onOpenPlugins: () -> Unit = {},
+    onOpenSystem: () -> Unit = {}, onOpenProfile: () -> Unit = {}) {
     var fingerprint by remember { mutableStateOf(store.fingerprintEnabled) }
     var diagOn by remember { mutableStateOf(store.diagEnabled) }
     var autoRelogin by remember { mutableStateOf(store.autoReloginEnabled) }
@@ -1941,6 +1971,21 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
                     HorizontalDivider(Modifier.padding(start = 52.dp),
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                     SettingRow(Icons.Outlined.LocalOffer, "分类标签", onOpenTaxonomy)
+                }
+                Spacer(Modifier.height(24.dp))
+                Text("博客管理", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.surface)) {
+                    SettingRow(Icons.Outlined.Palette, "主题设置", onOpenThemes)
+                    HorizontalDivider(Modifier.padding(start = 52.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingRow(Icons.Outlined.Extension, "插件管理", onOpenPlugins)
+                    HorizontalDivider(Modifier.padding(start = 52.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingRow(Icons.Outlined.Settings, "系统设置", onOpenSystem)
+                    HorizontalDivider(Modifier.padding(start = 52.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    SettingRow(Icons.Outlined.Person, "用户资料", onOpenProfile)
                 }
                 Spacer(Modifier.height(24.dp))
                 Text("安全", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2075,7 +2120,7 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
                     SettingRow(Icons.Outlined.Logout, "退出登录", onLogout, destructive = true)
                 }
                 Spacer(Modifier.height(24.dp))
-                Text("主题设置、插件与系统设置将在里程碑 4 上线。",
+                Text("Halo Studio v0.4.0 · 主题、插件、系统设置与用户资料已上线。",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }

@@ -79,6 +79,30 @@ data class PageDetail(
 
 data class Overview(val posts: Int, val comments: Int, val attachments: Int, val visits: Int, val recent: List<PostItem>)
 
+/** Milestone 4: theme / plugin / system / profile (Halo 2.28 console API). */
+data class ThemeItem(
+    val name: String, val displayName: String, val description: String,
+    val version: String, val author: String, val logo: String,
+    val screenshot: String, val phase: String,
+    val settingName: String, val configMapName: String,
+    val homepage: String = "", val repo: String = ""
+)
+
+data class PluginItem(
+    val name: String, val displayName: String, val description: String,
+    val version: String, val author: String, val logo: String,
+    val enabled: Boolean, val phase: String,
+    val settingName: String, val configMapName: String,
+    val homepage: String = "", val repo: String = ""
+)
+
+data class UserProfile(
+    val name: String, val displayName: String, val email: String,
+    val avatar: String, val phone: String, val bio: String,
+    val roles: List<String> = emptyList(),
+    val annotations: JSONObject = JSONObject()
+)
+
 open class ApiException(message: String, val code: Int = 0) : Exception(message)
 
 /** Session is gone (401 / redirect to login). UI must clear the saved
@@ -143,7 +167,7 @@ object HaloApi {
     @Volatile var diagEnabled: Boolean = false
     fun clearDiag() { synchronized(diagLines) { diagLines.clear() } }
     private fun redact(text: String): String = text
-        .replace(Regex("(?i)(password|cookie|token|authorization|_csrf|remember-me)[^,;\\s\"]*"), "$1=***")
+        .replace(Regex("(?i)(password|oldPassword|cookie|token|secret|api[_-]?key|authorization|_csrf|remember-me)[^,;\\s\"]*"), "$1=***")
         .replace(Regex("7656119\\d{10}"), "***")
     fun diag(message: String) {
         if (!diagEnabled) return
@@ -534,6 +558,17 @@ object HaloApi {
      *  into plain Chinese naming the field, instead of showing raw paths
      *  that get truncated in the pill (v0.2.7 screenshot). */
     private fun translateServerDetail(detail: String): String {
+        when {
+            detail.contains("configMapName is blank") ->
+                return "这个主题/插件没有可编辑的设置项"
+            detail.contains("Old password is incorrect") ->
+                return "原密码不正确，请重新输入"
+            detail.contains("display name is restricted", ignoreCase = true) ->
+                return "这个显示名称被系统保留了，换一个试试"
+            detail.contains("Theme not found") -> return "主题不存在，可能已被删除"
+            detail.contains("Access Denied") || detail.contains("AccessDenied") ->
+                return "当前账号没有权限做这个操作"
+        }
         val fields = mapOf(
             "title" to "文章标题", "slug" to "链接名（slug）", "displayName" to "名称",
             "visible" to "可见性", "cover" to "封面图", "excerpt" to "摘要",
@@ -1018,6 +1053,19 @@ object HaloApi {
             AttachmentGroup(
                 o.optJSONObject("metadata")?.optString("name") ?: "",
                 o.optJSONObject("spec")?.optString("displayName") ?: displayName)
+        }
+
+    /** Storage policies for system attachment settings picker. */
+    suspend fun attachmentPolicies(base: String, cookie: String): List<Taxon> =
+        withContext(Dispatchers.IO) {
+            val items = getJson("$base/apis/storage.halo.run/v1alpha1/policies?page=1&size=100", cookie)
+                .optJSONArray("items") ?: JSONArray()
+            (0 until items.length()).mapNotNull { i ->
+                val o = items.optJSONObject(i) ?: return@mapNotNull null
+                val name = o.optJSONObject("metadata")?.optString("name") ?: ""
+                val display = o.optJSONObject("spec")?.optString("displayName") ?: ""
+                if (name.isBlank()) null else Taxon(name, display.ifBlank { name })
+            }
         }
 
     /** Default storage policy name; upload requires policyName. */
@@ -1549,6 +1597,289 @@ object HaloApi {
         }
     }
 
+
+    // ================= Milestone 4: themes / plugins / system / profile =================
+    // Endpoints verified against halo-dev/halo v2.28.0 source:
+    // ThemeEndpoint / PluginEndpoint / SystemConfigEndpoint / UserEndpoint
+    // (console group api.console.halo.run/v1alpha1) and the console UI's
+    // use-system-config composable (system Setting + per-group config).
+    // All go through exec(), so the diagnostic log records method/path/
+    // status/duration with redaction, never bodies or credentials.
+
+    private fun parseTheme(o: JSONObject): ThemeItem {
+        val spec = o.optJSONObject("spec") ?: JSONObject()
+        val status = o.optJSONObject("status") ?: JSONObject()
+        val name = o.optJSONObject("metadata")?.optString("name") ?: ""
+        return ThemeItem(
+            name = name,
+            displayName = spec.optString("displayName").ifBlank { name },
+            description = spec.optString("description"),
+            version = spec.optString("version"),
+            author = spec.optJSONObject("author")?.optString("name") ?: "",
+            logo = spec.optString("logo"),
+            screenshot = status.optString("screenshot"),
+            phase = status.optString("phase"),
+            settingName = spec.optString("settingName"),
+            configMapName = spec.optString("configMapName"),
+            homepage = spec.optString("homepage"), repo = spec.optString("repo")
+        )
+    }
+
+    /** Installed themes + currently activated theme name (null if none). */
+    suspend fun themes(base: String, cookie: String):
+            Pair<String?, List<ThemeItem>> = withContext(Dispatchers.IO) {
+        val json = getJson(
+            "$base/apis/api.console.halo.run/v1alpha1/themes?page=1&size=100", cookie)
+        val items = json.optJSONArray("items") ?: JSONArray()
+        val list = (0 until items.length()).mapNotNull { i ->
+            items.optJSONObject(i)?.let { parseTheme(it) }
+        }.filter { it.name.isNotBlank() }.distinctBy { it.name }
+        val active = try {
+            val a = getJson(
+                "$base/apis/api.console.halo.run/v1alpha1/themes/-/activation", cookie)
+            a.optJSONObject("metadata")?.optString("name")?.ifBlank { null }
+        } catch (e: AuthExpiredException) { throw e }
+        catch (e: Exception) { null }
+        active to list
+    }
+
+    /** Switch the activated theme (PUT themes/{name}/activation). */
+    suspend fun activateTheme(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/themes/${enc(name)}/activation",
+                cookie, null)
+            diag("theme activate $name")
+        }
+    }
+
+    /** Setting form definition of a theme (spec.forms[].formSchema). */
+    suspend fun themeSetting(base: String, cookie: String, name: String): JSONObject =
+        withContext(Dispatchers.IO) {
+            getJson("$base/apis/api.console.halo.run/v1alpha1/themes/${enc(name)}/setting",
+                cookie)
+        }
+
+    /** Current theme setting values as JSON {group: {field: value}}. */
+    suspend fun themeJsonConfig(base: String, cookie: String, name: String): JSONObject =
+        withContext(Dispatchers.IO) {
+            getJson("$base/apis/api.console.halo.run/v1alpha1/themes/${enc(name)}/json-config",
+                cookie)
+        }
+
+    /** Save the whole theme JSON config (console UI does the same merge). */
+    suspend fun saveThemeJsonConfig(base: String, cookie: String, name: String,
+                                    config: JSONObject) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/themes/${enc(name)}/json-config",
+                cookie, config)
+            diag("theme json-config saved $name groups=${config.length()}")
+        }
+    }
+
+    /** Reset theme settings to defaults (PUT themes/{name}/reset-config). */
+    suspend fun resetThemeConfig(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/themes/${enc(name)}/reset-config",
+                cookie, null)
+            diag("theme config reset $name")
+        }
+    }
+
+    private fun parsePlugin(o: JSONObject): PluginItem {
+        val spec = o.optJSONObject("spec") ?: JSONObject()
+        val status = o.optJSONObject("status") ?: JSONObject()
+        val name = o.optJSONObject("metadata")?.optString("name") ?: ""
+        return PluginItem(
+            name = name,
+            displayName = spec.optString("displayName").ifBlank { name },
+            description = spec.optString("description"),
+            version = spec.optString("version"),
+            author = spec.optJSONObject("author")?.optString("name") ?: "",
+            logo = status.optString("logo").ifBlank { spec.optString("logo") },
+            enabled = spec.optBoolean("enabled"),
+            phase = status.optString("phase"),
+            settingName = spec.optString("settingName"),
+            configMapName = spec.optString("configMapName"),
+            homepage = spec.optString("homepage"), repo = spec.optString("repo")
+        )
+    }
+
+    suspend fun plugins(base: String, cookie: String): List<PluginItem> =
+        withContext(Dispatchers.IO) {
+            val json = getJson(
+                "$base/apis/api.console.halo.run/v1alpha1/plugins?page=1&size=100", cookie)
+            val items = json.optJSONArray("items") ?: JSONArray()
+            (0 until items.length()).mapNotNull { i ->
+                items.optJSONObject(i)?.let { parsePlugin(it) }
+            }.filter { it.name.isNotBlank() }.distinctBy { it.name }
+        }
+
+    /** Enable/disable a plugin (PUT plugins/{name}/plugin-state {enable}). */
+    suspend fun setPluginEnabled(base: String, cookie: String, name: String,
+                                 enable: Boolean) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/plugins/${enc(name)}/plugin-state",
+                cookie, JSONObject().put("enable", enable).put("async", false))
+            diag("plugin ${if (enable) "enable" else "disable"} $name")
+        }
+    }
+
+    suspend fun pluginSetting(base: String, cookie: String, name: String): JSONObject =
+        withContext(Dispatchers.IO) {
+            getJson("$base/apis/api.console.halo.run/v1alpha1/plugins/${enc(name)}/setting",
+                cookie)
+        }
+
+    suspend fun pluginJsonConfig(base: String, cookie: String, name: String): JSONObject =
+        withContext(Dispatchers.IO) {
+            getJson("$base/apis/api.console.halo.run/v1alpha1/plugins/${enc(name)}/json-config",
+                cookie)
+        }
+
+    suspend fun savePluginJsonConfig(base: String, cookie: String, name: String,
+                                     config: JSONObject) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/plugins/${enc(name)}/json-config",
+                cookie, config)
+            diag("plugin json-config saved $name groups=${config.length()}")
+        }
+    }
+
+    suspend fun resetPluginConfig(base: String, cookie: String, name: String) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/plugins/${enc(name)}/reset-config",
+                cookie, null)
+            diag("plugin config reset $name")
+        }
+    }
+
+    /** System Setting definition (groups basic/post/seo/user/...). */
+    suspend fun systemSetting(base: String, cookie: String): JSONObject =
+        withContext(Dispatchers.IO) {
+            getJson("$base/api/v1alpha1/settings/system", cookie)
+        }
+
+    /** One system config group, e.g. basic = {title, subtitle, logo...}. */
+    suspend fun systemConfigGroup(base: String, cookie: String,
+                                  group: String): JSONObject =
+        withContext(Dispatchers.IO) {
+            try {
+                getJson("$base/apis/api.console.halo.run/v1alpha1/systemconfigs/${enc(group)}",
+                    cookie)
+            } catch (e: ApiException) {
+                if (e.code == 404) JSONObject() else throw e
+            }
+        }
+
+    /** Save a whole system config group (merged client-side first,
+     *  exactly like the console UI's useSystemConfigGroup). */
+    suspend fun saveSystemConfigGroup(base: String, cookie: String, group: String,
+                                      config: JSONObject) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/systemconfigs/${enc(group)}",
+                cookie, config)
+            diag("system config saved group=$group")
+        }
+    }
+
+    /** Current user profile (GET console users/- -> DetailedUser). */
+    suspend fun currentUser(base: String, cookie: String): UserProfile =
+        withContext(Dispatchers.IO) {
+            val json = getJson("$base/apis/api.console.halo.run/v1alpha1/users/-", cookie)
+            val user = json.optJSONObject("user") ?: json
+            val spec = user.optJSONObject("spec") ?: JSONObject()
+            val meta = user.optJSONObject("metadata") ?: JSONObject()
+            val rolesArr = json.optJSONArray("roles") ?: JSONArray()
+            val roles = (0 until rolesArr.length()).mapNotNull { i ->
+                val r = rolesArr.optJSONObject(i) ?: return@mapNotNull null
+                r.optJSONObject("spec")?.optString("displayName")?.ifBlank { null }
+                    ?: r.optJSONObject("metadata")?.optString("name")
+            }.filter { it.isNotBlank() }
+            UserProfile(
+                name = meta.optString("name"),
+                displayName = spec.optString("displayName"),
+                email = spec.optString("email"),
+                avatar = spec.optString("avatar"),
+                phone = spec.optString("phone"),
+                bio = spec.optString("bio"),
+                roles = roles,
+                annotations = meta.optJSONObject("annotations") ?: JSONObject()
+            )
+        }
+
+    /** Update own profile incl. email/phone/avatar
+     *  (PUT console users/{name}, UpdateUserProfileRequest; annotations
+     *  are preserved so avatar/email-verify markers are not wiped). */
+    suspend fun updateUserProfile(base: String, cookie: String,
+                                  profile: UserProfile) {
+        withContext(Dispatchers.IO) {
+            val body = JSONObject()
+                .put("displayName", profile.displayName)
+                .put("email", profile.email)
+                .put("avatar", profile.avatar)
+                .put("phone", profile.phone)
+                .put("bio", profile.bio)
+                .put("annotations", profile.annotations)
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/users/${enc(profile.name)}",
+                cookie, body)
+            diag("user profile updated ${profile.name}")
+        }
+    }
+
+    /** Change own password (PUT console users/-/password).
+     *  Passwords are never logged. */
+    suspend fun changeOwnPassword(base: String, cookie: String,
+                                  oldPassword: String, newPassword: String) {
+        withContext(Dispatchers.IO) {
+            requestJson("PUT",
+                "$base/apis/api.console.halo.run/v1alpha1/users/-/password",
+                cookie, JSONObject()
+                    .put("oldPassword", oldPassword)
+                    .put("password", newPassword))
+            diag("user password changed")
+        }
+    }
+
+    /** Upload own avatar (POST console users/{name}/avatar, multipart
+     *  field "file", png/jpg/jpeg/gif, max 2MB server-side). */
+    suspend fun uploadAvatar(base: String, cookie: String, userName: String,
+                             fileName: String, mime: String, bytes: ByteArray) {
+        withContext(Dispatchers.IO) {
+            val boundary = "----HaloAdmin" + System.currentTimeMillis()
+            val payload = java.io.ByteArrayOutputStream().apply {
+                write(("--$boundary\r\n" +
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
+                    "Content-Type: $mime\r\n\r\n").toByteArray(Charsets.UTF_8))
+                write(bytes)
+                write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+            }.toByteArray()
+            val builder = reqBuilder(
+                "$base/apis/api.console.halo.run/v1alpha1/users/${enc(userName)}/avatar",
+                cookie)
+            xsrf(cookie)?.let { builder.header("X-XSRF-TOKEN", it) }
+            val c = exec(builder.post(payload.toRequestBody(
+                "multipart/form-data; boundary=$boundary".toMediaType())).build())
+            checkAuth(c, base)
+            if (c.code !in 200..299) {
+                val detail = try {
+                    JSONObject(c.body).optString("detail")
+                } catch (e: Exception) { "" }
+                throw ApiException(
+                    "头像上传失败（${c.code}）" +
+                        if (detail.isBlank()) "，请换一张 png/jpg 图片再试（不超过 2MB）"
+                        else "：$detail", c.code)
+            }
+            diag("user avatar uploaded $userName")
+        }
+    }
 
     /** Upload an image to Halo attachments; returns its permalink.
      *  真机 404 根因: endpoint group is console.api.storage.halo.run,
