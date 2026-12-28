@@ -26,6 +26,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -47,6 +48,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.window.Dialog
@@ -108,14 +110,14 @@ import com.kyant.backdrop.shadow.Shadow
 // Apple HIG tokens: Large Title 34 / Title2 22 / Headline 17 semibold / Body 17 /
 // Footnote 13 / Caption 12; 44dp touch targets; grouped background + card surfaces;
 // accent systemBlue; liquid glass only on the floating tab bar (functional layer).
-private val AccentLight = Color(0xFF007AFF)
+private val AccentLight = Color(0xFF0066CC) // accessible blue: white text 5.57:1 (007AFF was 4.02:1)
 private val AccentDark = Color(0xFF0A84FF)
 
 @Composable
 fun HaloTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     val scheme = if (dark) darkColorScheme(
-        primary = AccentDark, onPrimary = Color.White,
+        primary = AccentDark, onPrimary = Color.Black, // white on 0A84FF is 3.65:1; black is 5.76:1
         background = Color(0xFF000000), surface = Color(0xFF1C1C1E),
         surfaceVariant = Color(0xFF2C2C2E), onBackground = Color.White, onSurface = Color.White,
         onSurfaceVariant = Color(0xFFAEAEB2), outlineVariant = Color(0xFF38383A),
@@ -722,7 +724,7 @@ fun GlassTabBar(current: Tab, onSelect: (Tab) -> Unit, glassLevel: Int,
                 Column(
                     Modifier.weight(1f).height(48.dp)
                         .clip(RoundedCornerShape(percent = 50))
-                        .clickable { onSelect(t) }
+                        .selectable(selected = selected, role = Role.Tab) { onSelect(t) }
                         .padding(vertical = 4.dp)
                         .graphicsLayer {
                             scaleX = iconScale; scaleY = iconScale
@@ -731,7 +733,7 @@ fun GlassTabBar(current: Tab, onSelect: (Tab) -> Unit, glassLevel: Int,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Icon(t.icon, t.label, Modifier.size(22.dp), tint = tint)
-                    Text(t.label, fontSize = 10.sp, lineHeight = 12.sp,
+                    Text(t.label, fontSize = 11.sp, lineHeight = 13.sp,
                         color = tint,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
                 }
@@ -1612,9 +1614,9 @@ fun PostsScreen(store: Store, site: Site, cookie: String, refreshKey: Int,
                     } catch (e: Exception) { error = HaloApi.friendlyError(e) }
                     refreshing = false
                 }
-            }, modifier = Modifier.fillMaxSize()) {
+            }, modifier = Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 104.dp)) {
+            contentPadding = PaddingValues(top = 8.dp, bottom = 104.dp)) {
         // Unpublished new-post drafts only (same card style, orange
         // 未发布草稿 badge, tap to continue, trash to delete).
         items(if (filtering) emptyList() else drafts) { draft ->
@@ -2120,7 +2122,7 @@ fun MoreScreen(store: Store, activity: MainActivity, site: Site, glassLevel: Int
                     SettingRow(Icons.Outlined.Logout, "退出登录", onLogout, destructive = true)
                 }
                 Spacer(Modifier.height(24.dp))
-                Text("Halo Studio v0.4.0 · 主题、插件、系统设置与用户资料已上线。",
+                Text("Halo Studio v0.4.3 · 苹果审查与主题三设备预览。",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
