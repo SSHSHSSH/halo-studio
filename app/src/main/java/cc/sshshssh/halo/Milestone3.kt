@@ -1061,7 +1061,7 @@ fun TaxonomyScreen(site: Site, cookie: String, glassLevel: Int,
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-            Spacer(Modifier.height(64.dp))
+            Spacer(Modifier.statusBarsPadding().height(64.dp))
             AppleSegmented(listOf("分类", "标签"), segment, { segment = it },
                 Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
             if (error != null) Text(error!!,
@@ -1300,7 +1300,7 @@ fun PagesScreen(site: Site, cookie: String, glassLevel: Int, refreshKey: Int,
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-            Spacer(Modifier.height(64.dp))
+            Spacer(Modifier.statusBarsPadding().height(64.dp))
             AppleSearchField(query, { query = it }, "搜索页面",
                 Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
             if (error != null) Text(error!!,
@@ -1609,7 +1609,7 @@ fun PageEditorScreen(store: Store, site: Site, cookie: String,
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)
             .imePadding()) {
-            Spacer(Modifier.height(64.dp))
+            Spacer(Modifier.statusBarsPadding().height(64.dp))
             Row(Modifier.padding(horizontal = 20.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 AppleSegmented(listOf("富文本", "Markdown"),

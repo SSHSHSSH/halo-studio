@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -522,6 +523,12 @@ fun SettingEditorScreen(
     var saving by remember { mutableStateOf(false) }
     var savedMsg by remember { mutableStateOf<String?>(null) }
     var confirmLeave by remember { mutableStateOf(false) }
+    // Group selector (老大): chips auto-generated from the schema's
+    // groups (theme/plugin/system alike, nothing hard-coded to Hao);
+    // null = 全部, otherwise only that group is shown. Dirty state is
+    // per-group and preserved across switching.
+    var selectedGroup by remember(site.url, title) {
+        mutableStateOf<String?>(null) }
     var pendingUploadKey by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val backdrop = rememberLayerBackdrop()
@@ -629,7 +636,8 @@ fun SettingEditorScreen(
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-            Spacer(Modifier.height(64.dp))
+            Spacer(Modifier.statusBarsPadding().height(
+                if ((groups?.size ?: 0) > 1) 118.dp else 64.dp))
             M4ErrorBar(error) { if (groups == null) doLoad() }
             if (error == null && savedMsg != null) {
                 Row(Modifier.fillMaxWidth()
@@ -653,7 +661,8 @@ fun SettingEditorScreen(
                         "这个设置没有提供表单字段，不用在这里改。")
                 defs != null -> LazyColumn(Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 110.dp)) {
-                    defs.forEach { g ->
+                    defs.filter { selectedGroup == null ||
+                        it.group == selectedGroup }.forEach { g ->
                         item(key = "group-${g.group}") {
                             Column(Modifier.padding(horizontal = 20.dp)) {
                                 Spacer(Modifier.height(18.dp))
@@ -696,8 +705,47 @@ fun SettingEditorScreen(
                 }
             }
         }
-        OverlayTopBar(title, glassLevel, backdrop, onBack = { tryLeave() }) {
-            if (saving) CircularProgressIndicator(Modifier.size(24.dp))
+        Column(Modifier.fillMaxWidth()) {
+            OverlayTopBar(title, glassLevel, backdrop,
+                onBack = { tryLeave() }) {
+                if (saving) CircularProgressIndicator(Modifier.size(24.dp))
+            }
+            val chipGroups = groups
+            if (chipGroups != null && chipGroups.size > 1) {
+                Row(Modifier.fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val chips = listOf<Pair<String?, String>>(
+                        null to "全部") +
+                        chipGroups.map { it.group to it.label }
+                    chips.forEach { (value, label) ->
+                        val selected = selectedGroup == value
+                        Row(Modifier.height(38.dp)
+                            .liquidGlass(glassLevel, backdrop, CircleShape)
+                            .clip(CircleShape)
+                            .background(if (selected)
+                                MaterialTheme.colorScheme.primary
+                                    .copy(alpha = 0.88f)
+                                else Color.Transparent)
+                            .clickable { selectedGroup = value }
+                            .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(label, fontSize = 14.sp,
+                                fontWeight = if (selected)
+                                    FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) Color.White
+                                    else MaterialTheme.colorScheme.onSurface)
+                            if (value != null && value in dirtyGroups) {
+                                Spacer(Modifier.width(6.dp))
+                                Box(Modifier.size(7.dp).clip(CircleShape)
+                                    .background(if (selected) Color.White
+                                        else MaterialTheme.colorScheme.primary))
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Floating save pill: functional layer, outside the recording
         // layer (glass must never sit inside layerBackdrop content).
@@ -788,7 +836,7 @@ fun ThemesScreen(site: Site, cookie: String, glassLevel: Int,
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-            Spacer(Modifier.height(64.dp))
+            Spacer(Modifier.statusBarsPadding().height(64.dp))
             AppleSearchField(query, { query = it }, "搜索主题",
                 Modifier.padding(horizontal = 20.dp))
             M4ErrorBar(error) { load() }
@@ -1031,7 +1079,7 @@ fun PluginsScreen(site: Site, cookie: String, glassLevel: Int,
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-            Spacer(Modifier.height(64.dp))
+            Spacer(Modifier.statusBarsPadding().height(64.dp))
             AppleSearchField(query, { query = it }, "搜索插件",
                 Modifier.padding(horizontal = 20.dp))
             Spacer(Modifier.height(10.dp))
@@ -1357,7 +1405,7 @@ fun ProfileScreen(site: Site, cookie: String, glassLevel: Int,
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-            Spacer(Modifier.height(64.dp))
+            Spacer(Modifier.statusBarsPadding().height(64.dp))
             M4ErrorBar(error) { if (profile == null) load() }
             val p = profile
             if (p == null && error == null) {

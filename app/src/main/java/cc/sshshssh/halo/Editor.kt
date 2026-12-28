@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -2065,8 +2066,29 @@ fun ArticlePreview(title: String, meta: String, cover: String,
     val previewBackdrop = rememberLayerBackdrop()
     val dark = isSystemInDarkTheme()
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-    Column(
+    // vc29 flicker audit (老大真机, 备用一加13): ALL preview glass
+    // (back/segmented/refresh/device/hint/loading capsule) sampled
+    // previewBackdrop, and that recorded layer CONTAINED the WebView.
+    // A WebView is a hardware surface that repaints on its own clock
+    // (theme loader, cover glow, progress), so the recorded layer was
+    // re-recorded frame after frame and every drawBackdrop glass
+    // re-sampled blur+lens against a moving/partially-capturable
+    // surface -> all glass flickered together, even at rest while the
+    // loading spinner kept invalidating. Fix: glass now samples ONLY
+    // this static gradient layer (never invalidates after first draw);
+    // the WebView/native content below is NOT recorded at all.
+    // Trade-off: preview glass no longer refracts the article text
+    // scrolling under it; stability wins (apple-design: glass is a
+    // functional material, it must not shimmer at rest).
+    Box(
         Modifier.fillMaxSize().layerBackdrop(previewBackdrop)
+            .background(Brush.verticalGradient(listOf(
+                MaterialTheme.colorScheme.background,
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                MaterialTheme.colorScheme.background)))
+    )
+    Column(
+        Modifier.fillMaxSize()
             .statusBarsPadding()
             .padding(top = if (mode == "web") 158.dp else 64.dp)
     ) {
@@ -2378,16 +2400,22 @@ fun ArticlePreview(title: String, meta: String, cover: String,
                     indication = null) { },
             contentAlignment = Alignment.Center
         ) {
-            Row(
-                Modifier.liquidGlass(glassLevel, previewBackdrop, CircleShape)
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CircularProgressIndicator(
-                    Modifier.size(18.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(10.dp))
-                Text("正在加载预览", fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // Spinner isolated from the glass layer: the glass is a
+            // sibling background, so the infinite spinner animation
+            // invalidates only its own layer, never the drawBackdrop.
+            Box {
+                Box(Modifier.matchParentSize()
+                    .liquidGlass(glassLevel, previewBackdrop, CircleShape))
+                Row(
+                    Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text("正在加载预览", fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }
@@ -2520,11 +2548,6 @@ fun ArticlePreview(title: String, meta: String, cover: String,
                     modifier = Modifier
                         .liquidGlass(glassLevel, previewBackdrop, CircleShape)
                         .padding(horizontal = 12.dp, vertical = 6.dp))
-            }
-            if (webProgress in 1..99) {
-                LinearProgressIndicator(
-                    progress = { webProgress / 100f },
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(2.dp))
             }
         }
     }
