@@ -7,6 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.horizontalScroll
@@ -35,6 +36,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -84,9 +88,20 @@ fun fmtTime(iso: String): String {
 
 @Composable
 fun StatusBadge(text: String, color: Color) {
-    Text(text, fontSize = 12.sp, color = color,
+    // Apple accessibility/color: 12sp status text needs 4.5:1. The raw
+    // iOS green/orange on a 14% tint fail in light mode, so map known
+    // status hues to darker light / brighter dark variants. Status is
+    // always text + color, never color alone.
+    val dark = isSystemInDarkTheme()
+    val fg = when (color) {
+        Color(0xFF34C759) -> if (dark) Color(0xFF30D158) else Color(0xFF1F7A33)
+        Color(0xFFFF9500) -> if (dark) Color(0xFFFF9F0A) else Color(0xFF8A5200)
+        Color(0xFFFF3B30) -> if (dark) Color(0xFFFF6961) else Color(0xFFD70015)
+        else -> color
+    }
+    Text(text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = fg,
         modifier = Modifier.clip(CircleShape)
-            .background(color.copy(alpha = 0.14f))
+            .background(color.copy(alpha = 0.16f))
             .padding(horizontal = 8.dp, vertical = 3.dp))
 }
 
@@ -115,9 +130,11 @@ fun AppleSearchField(value: String, onChange: (String) -> Unit,
             },
             modifier = Modifier.weight(1f))
         if (value.isNotEmpty()) {
-            Icon(Icons.Filled.Cancel, "清除搜索", Modifier.size(20.dp)
-                .clickable { onChange("") },
-                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(Modifier.size(44.dp).clickable(role = Role.Button) { onChange("") },
+                contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Cancel, "清除搜索", Modifier.size(20.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
@@ -132,11 +149,11 @@ fun AppleSegmented(options: List<String>, selected: Int,
         .padding(3.dp)) {
         options.forEachIndexed { i, label ->
             val active = i == selected
-            Box(Modifier.weight(1f).height(38.dp)
+            Box(Modifier.weight(1f).height(44.dp)
                 .clip(RoundedCornerShape(9.dp))
                 .background(if (active) MaterialTheme.colorScheme.surface
                             else Color.Transparent)
-                .clickable { onSelect(i) },
+                .selectable(selected = active, role = Role.Tab) { onSelect(i) },
                 contentAlignment = Alignment.Center) {
                 Text(label, fontSize = 15.sp,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
@@ -153,11 +170,12 @@ fun FilterChipRow(labels: List<String>, selected: Int, onSelect: (Int) -> Unit) 
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         labels.forEachIndexed { i, label ->
             val active = i == selected
-            Box(Modifier.clip(CircleShape)
+            Box(Modifier.heightIn(min = 44.dp).clip(CircleShape)
                 .background(if (active) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.surface)
-                .clickable { onSelect(i) }
-                .padding(horizontal = 14.dp, vertical = 9.dp)) {
+                .selectable(selected = active, role = Role.Tab) { onSelect(i) }
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center) {
                 Text(label, fontSize = 14.sp,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (active) MaterialTheme.colorScheme.onPrimary
@@ -244,7 +262,7 @@ fun OverlayTopBar(title: String, glassLevel: Int, backdrop: Backdrop,
         verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(44.dp)
             .liquidGlass(glassLevel, backdrop, RoundedCornerShape(22.dp))
-            .clickable { onBack() }, contentAlignment = Alignment.Center) {
+            .clickable(role = Role.Button) { onBack() }, contentAlignment = Alignment.Center) {
             Icon(Icons.Filled.ArrowBackIosNew, "返回", Modifier.size(20.dp))
         }
         Spacer(Modifier.width(12.dp))
@@ -260,7 +278,7 @@ fun GlassActionButton(glassLevel: Int, backdrop: Backdrop, icon: ImageVector,
                       desc: String, onClick: () -> Unit) {
     Box(Modifier.size(44.dp)
         .liquidGlass(glassLevel, backdrop, RoundedCornerShape(22.dp))
-        .clickable { onClick() }, contentAlignment = Alignment.Center) {
+        .clickable(role = Role.Button) { onClick() }, contentAlignment = Alignment.Center) {
         Icon(icon, desc, Modifier.size(22.dp))
     }
 }
@@ -329,9 +347,9 @@ fun CommentsScreen(site: Site, cookie: String, active: Boolean,
             fontSize = 15.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
         PullToRefreshBox(isRefreshing = refreshing,
             onRefresh = { refreshing = true; load(true) },
-            modifier = Modifier.fillMaxSize()) {
+            modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 104.dp)) {
+                contentPadding = PaddingValues(top = 8.dp, bottom = 104.dp)) {
                 when {
                     items == null -> item {
                         Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
@@ -736,7 +754,7 @@ fun AttachmentsScreen(site: Site, cookie: String, active: Boolean,
                 groups.map { it.name to it.displayName }
             chips.forEach { (value, label) ->
                 val selected = filterGroup == value
-                Box(Modifier.clip(CircleShape)
+                Box(Modifier.heightIn(min = 44.dp).clip(CircleShape)
                     .background(if (selected) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.surface)
                     .combinedClickable(onClick = { filterGroup = value },
@@ -753,10 +771,11 @@ fun AttachmentsScreen(site: Site, cookie: String, active: Boolean,
                         maxLines = 1)
                 }
             }
-            Box(Modifier.clip(CircleShape)
+            Box(Modifier.heightIn(min = 44.dp).clip(CircleShape)
                 .background(MaterialTheme.colorScheme.surface)
-                .clickable { newGroup = true }
-                .padding(horizontal = 14.dp, vertical = 9.dp)) {
+                .clickable(role = Role.Button) { newGroup = true }
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Add, null, Modifier.size(16.dp),
                         tint = MaterialTheme.colorScheme.primary)
@@ -780,9 +799,9 @@ fun AttachmentsScreen(site: Site, cookie: String, active: Boolean,
             fontSize = 15.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
         PullToRefreshBox(isRefreshing = refreshing,
             onRefresh = { refreshing = true; load(true) },
-            modifier = Modifier.fillMaxSize()) {
+            modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 120.dp)) {
+                contentPadding = PaddingValues(top = 8.dp, bottom = 120.dp)) {
                 when {
                     items == null -> item {
                         Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
@@ -1067,8 +1086,8 @@ fun TaxonomyScreen(site: Site, cookie: String, glassLevel: Int,
             if (error != null) Text(error!!,
                 color = MaterialTheme.colorScheme.error, fontSize = 15.sp,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
-            LazyColumn(Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 40.dp)) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 40.dp)) {
                 if (segment == 0) {
                     when {
                         categories == null -> item { SkeletonCards() }
@@ -1308,9 +1327,9 @@ fun PagesScreen(site: Site, cookie: String, glassLevel: Int, refreshKey: Int,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
             PullToRefreshBox(isRefreshing = refreshing,
                 onRefresh = { refreshing = true; load(true) },
-                modifier = Modifier.fillMaxSize()) {
+                modifier = Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 40.dp)) {
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 40.dp)) {
                     when {
                         items == null -> item { SkeletonCards() }
                         items!!.isEmpty() -> item {

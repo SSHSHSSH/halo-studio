@@ -280,14 +280,16 @@ fun Modifier.liquidGlass(level: Int, backdrop: Backdrop,
                     lens(18f.dp.toPx(), 22f.dp.toPx())
                 }
             },
-            highlight = { Highlight.Default.copy(alpha = if (level == 2) 1f else 0.8f) },
+            highlight = { Highlight.Default.copy(alpha = when { dark && level == 2 -> 0.55f; dark -> 0.42f; level == 2 -> 1f; else -> 0.8f }) },
             shadow = { Shadow.Default },
-            innerShadow = if (level == 2) ({ InnerShadow(radius = 8.dp, alpha = 0.6f) }) else null,
+            innerShadow = if (level == 2) ({ InnerShadow(radius = 8.dp, alpha = if (dark) 0.35f else 0.6f) }) else null,
             onDrawSurface = {
-                drawRect(if (dark) Color(0xFF121212).copy(alpha = 0.35f)
+                drawRect(if (dark) Color(0xFF121212).copy(alpha = 0.28f)
                          else Color(0xFFFAFAFA).copy(alpha = 0.4f))
             }
-        )
+        ).border(0.5.dp,
+            (if (dark) Color.White else Color.Black).copy(alpha = if (dark) 0.10f else 0.05f),
+            shape)
     }
 }
 
@@ -1001,7 +1003,7 @@ fun EditorScreen(
                 animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
                 label = "segmentThumb")
             Box(
-                Modifier.offset(x = segW * thumbX).width(segW).height(34.dp)
+                Modifier.offset(x = segW * thumbX).width(segW).height(44.dp)
                     .shadow(3.dp, RoundedCornerShape(17.dp))
                     .clip(RoundedCornerShape(17.dp))
                     .background(if (dark) Color(0xFF636366).copy(alpha = 0.55f)
@@ -1015,7 +1017,7 @@ fun EditorScreen(
                     .forEach { (m, label) ->
                         val selected = mode == m
                         Box(
-                            Modifier.weight(1f).height(34.dp)
+                            Modifier.weight(1f).height(44.dp)
                                 .clip(RoundedCornerShape(17.dp))
                                 .clickable { switchMode(m) },
                             contentAlignment = Alignment.Center
@@ -1394,7 +1396,7 @@ fun EditorScreen(
                         .forEach { (value, label) ->
                             val selected = postSettings.visible == value
                             Box(
-                                Modifier.weight(1f).height(34.dp)
+                                Modifier.weight(1f).height(44.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (selected) MaterialTheme.colorScheme.surface
                                                 else Color.Transparent)
@@ -1790,8 +1792,23 @@ fun EditorToolbar(
 @Composable
 private fun ToolButton(
     label: String?, icon: ImageVector?, active: Boolean,
-    enabled: Boolean = true, onClick: () -> Unit
+    enabled: Boolean = true, desc: String? = label, onClick: () -> Unit
 ) {
+    val a11yDesc = desc ?: when (icon) {
+        Icons.Filled.FormatBold -> "粗体"
+        Icons.Filled.FormatItalic -> "斜体"
+        Icons.Filled.FormatUnderlined -> "下划线"
+        Icons.Filled.FormatStrikethrough -> "删除线"
+        Icons.Filled.FormatListBulleted -> "无序列表"
+        Icons.Filled.FormatListNumbered -> "有序列表"
+        Icons.Filled.FormatQuote -> "引用"
+        Icons.Filled.Code -> "代码"
+        Icons.Outlined.Link -> "插入链接"
+        Icons.Outlined.Image -> "插入图片"
+        Icons.Filled.Undo -> "撤销"
+        Icons.Filled.Redo -> "重做"
+        else -> "格式工具"
+    }
     val tint = when {
         !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
         active -> MaterialTheme.colorScheme.primary
@@ -1804,7 +1821,7 @@ private fun ToolButton(
             .clickable(enabled = enabled) { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        if (icon != null) Icon(icon, label, Modifier.size(22.dp), tint = tint)
+        if (icon != null) Icon(icon, a11yDesc, Modifier.size(22.dp), tint = tint)
         else Text(label ?: "", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = tint)
     }
 }
@@ -2008,7 +2025,7 @@ fun PreviewImage(url: String, modifier: Modifier = Modifier) {
 
 /** UA matching the preview device class so UA-sniffing themes also
  *  serve the right layout, not just CSS-width responsive ones. */
-private fun webPreviewUa(device: String): String = when (device) {
+fun webPreviewUa(device: String): String = when (device) {
     "desktop" -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
     "tablet" -> "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) " +
@@ -2090,7 +2107,7 @@ fun ArticlePreview(title: String, meta: String, cover: String,
     Column(
         Modifier.fillMaxSize()
             .statusBarsPadding()
-            .padding(top = if (mode == "web") 158.dp else 64.dp)
+            .padding(top = if (mode == "web") 112.dp else 64.dp)
     ) {
         if (mode == "web") {
             if (webPreviewUrl == null) {
@@ -2392,7 +2409,7 @@ fun ArticlePreview(title: String, meta: String, cover: String,
     if (webMaskAlpha > 0.01f) {
         Box(
             Modifier.fillMaxSize().statusBarsPadding()
-                .padding(top = 158.dp)
+                .padding(top = 112.dp)
                 .graphicsLayer { alpha = webMaskAlpha }
                 .background(MaterialTheme.colorScheme.background)
                 .clickable(
@@ -2413,7 +2430,7 @@ fun ArticlePreview(title: String, meta: String, cover: String,
                     CircularProgressIndicator(
                         Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
-                    Text("正在加载预览", fontSize = 14.sp,
+                    Text("正在加载最新已同步草稿", fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -2445,7 +2462,7 @@ fun ArticlePreview(title: String, meta: String, cover: String,
                     animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f),
                     label = "previewSegmentThumb")
                 Box(
-                    Modifier.offset(x = segW * thumbX).width(segW).height(38.dp)
+                    Modifier.offset(x = segW * thumbX).width(segW).height(44.dp)
                         .shadow(3.dp, RoundedCornerShape(19.dp))
                         .clip(RoundedCornerShape(19.dp))
                         .background(if (dark) Color(0xFF636366).copy(alpha = 0.55f)
@@ -2459,7 +2476,7 @@ fun ArticlePreview(title: String, meta: String, cover: String,
                         .forEach { (value, label) ->
                             val selected = mode == value
                             Box(
-                                Modifier.weight(1f).height(38.dp)
+                                Modifier.weight(1f).height(44.dp)
                                     .clip(RoundedCornerShape(19.dp))
                                     .clickable {
                                         if (value == "web" && mode != "web")
@@ -2497,8 +2514,8 @@ fun ArticlePreview(title: String, meta: String, cover: String,
             // Device width switch in one glass capsule, mirroring the
             // web console preview; selected item is a monochrome thumb.
             Row(
-                Modifier.fillMaxWidth().padding(top = 2.dp),
-                horizontalArrangement = Arrangement.Center
+                Modifier.fillMaxWidth().padding(top = 0.dp, end = 12.dp),
+                horizontalArrangement = Arrangement.End
             ) {
                 Row(
                     Modifier.liquidGlass(glassLevel, previewBackdrop, CircleShape)
@@ -2512,7 +2529,7 @@ fun ArticlePreview(title: String, meta: String, cover: String,
                     ).forEach { (value, label, icon) ->
                         val selected = device == value
                         Row(
-                            Modifier.height(36.dp).clip(CircleShape)
+                            Modifier.height(44.dp).clip(CircleShape)
                                 .background(if (selected)
                                     if (dark) Color(0xFF636366).copy(alpha = 0.55f)
                                     else Color.White.copy(alpha = 0.92f)
@@ -2528,7 +2545,7 @@ fun ArticlePreview(title: String, meta: String, cover: String,
                                 tint = if (selected) MaterialTheme.colorScheme.onSurface
                                        else MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.width(5.dp))
-                            Text(label, fontSize = 14.sp,
+                            Text(label, fontSize = 13.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold
                                              else FontWeight.Normal,
                                 color = if (selected) MaterialTheme.colorScheme.onSurface
@@ -2536,18 +2553,6 @@ fun ArticlePreview(title: String, meta: String, cover: String,
                         }
                     }
                 }
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(top = 8.dp, start = 20.dp, end = 20.dp),
-                horizontalArrangement = Arrangement.Center
-            ) {
-                Text("网页预览显示最新已同步草稿，改完等同步后点刷新拉最新",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .liquidGlass(glassLevel, previewBackdrop, CircleShape)
-                        .padding(horizontal = 12.dp, vertical = 6.dp))
             }
         }
     }

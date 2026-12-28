@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -26,8 +27,12 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.draw.clip
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -153,6 +158,43 @@ data class SettingGroupDef(
 )
 typealias SettingGroupDefField = SettingField
 
+
+/** Chinese display label: schema label wins when it has Chinese;
+ *  English camelCase keys (rightMenuEnable…) get a known mapping or
+ *  a readable fallback instead of showing the raw key. */
+private fun chineseSettingLabel(name: String, label: String): String {
+    if (label.any { it in '\u4e00'..'\u9fff' }) return label
+    val known = mapOf(
+        "rightMenuEnable" to "启用右键菜单",
+        "rightsideEnable" to "启用右下角悬浮按钮",
+        "readingMode" to "阅读模式", "musicEnable" to "启用音乐",
+        "siteName" to "站点名称", "siteUrl" to "站点地址",
+        "logo" to "站点 Logo", "favicon" to "站点图标",
+        "title" to "标题", "description" to "描述",
+        "keywords" to "关键词", "author" to "作者",
+        "enable" to "启用", "enabled" to "启用",
+        "show" to "显示", "visible" to "可见",
+        "darkMode" to "深色模式", "lightMode" to "浅色模式",
+        "commentEnable" to "允许评论", "searchEnable" to "启用搜索",
+        "tocEnable" to "显示目录", "shareEnable" to "启用分享",
+        "likeEnable" to "启用点赞", "rewardEnable" to "启用打赏",
+        "copyright" to "版权信息", "icp" to "ICP 备案",
+        "customCss" to "自定义 CSS", "customJs" to "自定义 JS",
+        "headHtml" to "头部 HTML", "footerHtml" to "页脚 HTML"
+    )
+    known[name]?.let { return it }
+    if (label.isNotBlank() && label != name) return label
+    val words = name.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2")
+        .replace('_', ' ').trim()
+    return when {
+        words.endsWith(" Enable", true) ->
+            "启用" + words.dropLast(7).trim().ifBlank { "此功能" }
+        words.endsWith(" Enabled", true) ->
+            "启用" + words.dropLast(8).trim().ifBlank { "此功能" }
+        else -> words.replaceFirstChar { it.uppercase() }
+    }
+}
+
 fun parseSettingGroups(setting: JSONObject): List<SettingGroupDef> {
     val forms = setting.optJSONObject("spec")?.optJSONArray("forms")
         ?: return emptyList()
@@ -213,7 +255,7 @@ private fun parseSchemaNodes(nodes: JSONArray, prefix: List<String>,
                 out += SettingField(
                     path = prefix + name,
                     type = type.ifBlank { "text" },
-                    label = label.ifBlank { name },
+                    label = chineseSettingLabel(name, label),
                     help = node.optString("help"),
                     options = options,
                     defaultValue = node.opt("value")?.takeIf { it != JSONObject.NULL },
@@ -509,7 +551,8 @@ fun SettingEditorScreen(
     onSave: suspend (Map<String, JSONObject>) -> Unit,
     onBack: () -> Unit,
     onAuthExpired: (String?) -> Unit = {},
-    onNotice: (String) -> Unit = {}
+    onNotice: (String) -> Unit = {},
+    showSitePreview: Boolean = false
 ) {
     var groups by remember(site.url, title) {
         mutableStateOf<List<SettingGroupDef>?>(null) }
@@ -530,6 +573,8 @@ fun SettingEditorScreen(
     var selectedGroup by remember(site.url, title) {
         mutableStateOf<String?>(null) }
     var pendingUploadKey by remember { mutableStateOf<String?>(null) }
+    var previewOpen by remember { mutableStateOf(false) }
+    var previewReloadToken by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val backdrop = rememberLayerBackdrop()
     val context = LocalContext.current
@@ -624,6 +669,7 @@ fun SettingEditorScreen(
                 dirtyGroups.clear()
                 error = null
                 savedMsg = "设置已保存"
+                previewReloadToken++ // 保存后预览自动刷新
                 onNotice("设置已保存")
             } catch (e: CancellationException) { throw e }
             catch (e: AuthExpiredException) { onAuthExpired(e.siteUrl ?: site.url) }
@@ -637,7 +683,7 @@ fun SettingEditorScreen(
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
             Spacer(Modifier.statusBarsPadding().height(
-                if ((groups?.size ?: 0) > 1) 118.dp else 64.dp))
+                if ((groups?.size ?: 0) > 1) 116.dp else 64.dp))
             M4ErrorBar(error) { if (groups == null) doLoad() }
             if (error == null && savedMsg != null) {
                 Row(Modifier.fillMaxWidth()
@@ -659,8 +705,8 @@ fun SettingEditorScreen(
                     g.fields.none { !it.isSection } } ->
                     EmptyState(Icons.Outlined.Tune, "没有可编辑的设置项",
                         "这个设置没有提供表单字段，不用在这里改。")
-                defs != null -> LazyColumn(Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 110.dp)) {
+                defs != null -> LazyColumn(Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 110.dp)) {
                     defs.filter { selectedGroup == null ||
                         it.group == selectedGroup }.forEach { g ->
                         item(key = "group-${g.group}") {
@@ -709,6 +755,13 @@ fun SettingEditorScreen(
             OverlayTopBar(title, glassLevel, backdrop,
                 onBack = { tryLeave() }) {
                 if (saving) CircularProgressIndicator(Modifier.size(24.dp))
+                if (showSitePreview) {
+                    Spacer(Modifier.width(8.dp))
+                    GlassActionButton(glassLevel, backdrop,
+                        Icons.Outlined.Visibility, "预览博客") {
+                        previewOpen = true
+                    }
+                }
             }
             val chipGroups = groups
             if (chipGroups != null && chipGroups.size > 1) {
@@ -721,14 +774,14 @@ fun SettingEditorScreen(
                         chipGroups.map { it.group to it.label }
                     chips.forEach { (value, label) ->
                         val selected = selectedGroup == value
-                        Row(Modifier.height(38.dp)
+                        Row(Modifier.height(44.dp)
                             .liquidGlass(glassLevel, backdrop, CircleShape)
                             .clip(CircleShape)
                             .background(if (selected)
                                 MaterialTheme.colorScheme.primary
                                     .copy(alpha = 0.88f)
                                 else Color.Transparent)
-                            .clickable { selectedGroup = value }
+                            .selectable(selected = selected, role = Role.Tab) { selectedGroup = value }
                             .padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             Text(label, fontSize = 14.sp,
@@ -747,13 +800,15 @@ fun SettingEditorScreen(
                 }
             }
         }
-        // Floating save pill: functional layer, outside the recording
-        // layer (glass must never sit inside layerBackdrop content).
-        if (dirtyGroups.isNotEmpty()) {
+        // Floating save pill: always visible (老大), bright only
+        // when there are unsaved changes, grey otherwise. Functional
+        // layer, outside the recording layer.
+        run {
+            val dirty = dirtyGroups.isNotEmpty()
             Box(Modifier.align(Alignment.BottomCenter)
                 .padding(bottom = 28.dp)
                 .liquidGlass(glassLevel, backdrop, RoundedCornerShape(28.dp))
-                .clickable(enabled = !saving) { save() }
+                .clickable(enabled = dirty && !saving) { save() }
                 .padding(horizontal = 28.dp, vertical = 15.dp),
                 contentAlignment = Alignment.Center) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -765,15 +820,24 @@ fun SettingEditorScreen(
                             fontWeight = FontWeight.SemiBold)
                     } else {
                         Icon(Icons.Filled.Check, null, Modifier.size(20.dp),
-                            tint = MaterialTheme.colorScheme.primary)
+                            tint = if (dirty) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                    .copy(alpha = 0.55f))
                         Spacer(Modifier.width(6.dp))
-                        Text("保存设置", fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary)
+                        Text(if (dirty) "保存设置" else "无改动",
+                            fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                            color = if (dirty) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                    .copy(alpha = 0.55f))
                     }
                 }
             }
         }
+    }
+    if (previewOpen) {
+        SitePreviewScreen(site, cookie, glassLevel, previewReloadToken,
+            dirty = dirtyGroups.isNotEmpty(), saving = saving,
+            onSave = { save() }, onClose = { previewOpen = false })
     }
     if (confirmLeave) {
         ConfirmDialog("改动还没保存", "离开这页，未保存的设置改动会丢掉。",
@@ -799,6 +863,7 @@ fun ThemesScreen(site: Site, cookie: String, glassLevel: Int,
     var confirmActivate by remember { mutableStateOf<ThemeItem?>(null) }
     var confirmReset by remember { mutableStateOf<ThemeItem?>(null) }
     var editingSettings by remember { mutableStateOf<ThemeItem?>(null) }
+    var previewOpen by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var refreshing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -848,9 +913,9 @@ fun ThemesScreen(site: Site, cookie: String, glassLevel: Int,
             }
             PullToRefreshBox(isRefreshing = refreshing,
                 onRefresh = { refreshing = true; load() },
-                modifier = Modifier.fillMaxSize()) {
+                modifier = Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 40.dp)) {
+                    contentPadding = PaddingValues(top = 12.dp, bottom = 40.dp)) {
                     when {
                         list == null && error == null -> item { SkeletonCards() }
                         shown != null && shown.isEmpty() -> item {
@@ -905,7 +970,10 @@ fun ThemesScreen(site: Site, cookie: String, glassLevel: Int,
                 }
             }
         }
-        OverlayTopBar("主题设置", glassLevel, backdrop, onBack)
+        OverlayTopBar("主题设置", glassLevel, backdrop, onBack) {
+            GlassActionButton(glassLevel, backdrop,
+                Icons.Outlined.Visibility, "预览博客") { previewOpen = true }
+        }
     }
 
     confirmActivate?.let { theme ->
@@ -931,6 +999,10 @@ fun ThemesScreen(site: Site, cookie: String, glassLevel: Int,
             }
         }
     }
+    if (previewOpen) {
+        SitePreviewScreen(site, cookie, glassLevel, 0,
+            onClose = { previewOpen = false })
+    }
     editingSettings?.let { theme ->
         SettingEditorScreen(
             title = "${theme.displayName} 设置", site = site,
@@ -951,7 +1023,8 @@ fun ThemesScreen(site: Site, cookie: String, glassLevel: Int,
                 HaloApi.saveThemeJsonConfig(site.url, cookie, theme.name, whole)
             },
             onBack = { editingSettings = null },
-            onAuthExpired = onAuthExpired, onNotice = onNotice)
+            onAuthExpired = onAuthExpired, onNotice = onNotice,
+            showSitePreview = true)
     }
 }
 
@@ -1096,9 +1169,9 @@ fun PluginsScreen(site: Site, cookie: String, glassLevel: Int,
             }
             PullToRefreshBox(isRefreshing = refreshing,
                 onRefresh = { refreshing = true; load() },
-                modifier = Modifier.fillMaxSize()) {
+                modifier = Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 40.dp)) {
+                    contentPadding = PaddingValues(top = 12.dp, bottom = 40.dp)) {
                     when {
                         list == null && error == null -> item { SkeletonCards() }
                         shown != null && shown.isEmpty() -> item {
@@ -1180,7 +1253,8 @@ fun PluginsScreen(site: Site, cookie: String, glassLevel: Int,
                 HaloApi.savePluginJsonConfig(site.url, cookie, plugin.name, whole)
             },
             onBack = { editingSettings = null },
-            onAuthExpired = onAuthExpired, onNotice = onNotice)
+            onAuthExpired = onAuthExpired, onNotice = onNotice,
+            showSitePreview = true)
     }
 }
 
@@ -1411,8 +1485,8 @@ fun ProfileScreen(site: Site, cookie: String, glassLevel: Int,
             if (p == null && error == null) {
                 SkeletonCards()
             } else if (p != null) {
-                LazyColumn(Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 110.dp)) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 110.dp)) {
                     item {
                         Column(Modifier.padding(horizontal = 20.dp)) {
                             Spacer(Modifier.height(12.dp))
@@ -1612,6 +1686,313 @@ fun ProfileScreen(site: Site, cookie: String, glassLevel: Int,
                     } catch (e: Exception) {
                         error = "修改密码失败：" + HaloApi.friendlyError(e)
                     } finally { busy = false }
+                }
+            }
+        }
+    }
+}
+
+/** Full-screen site preview for theme settings (老大): 首页/文章
+ *  switch, glass controls sample only a static gradient (WebView is
+ *  never recorded — vc29 flicker lesson), mask covers body only and
+ *  merges with the loading capsule, fail-open after 15s. Saving from
+ *  the preview (dirty pill) bumps reloadToken in the editor, which
+ *  recreates the WebView with a cache-busted URL = auto refresh. */
+@Composable
+fun SitePreviewScreen(site: Site, cookie: String, glassLevel: Int,
+                      reloadToken: Int, dirty: Boolean = false,
+                      saving: Boolean = false,
+                      onSave: () -> Unit = {}, onClose: () -> Unit) {
+    var mode by remember { mutableStateOf("home") } // home|article
+    var device by remember { mutableStateOf("phone") } // desktop|tablet|phone, same as article web preview
+    var articleName by remember(site.url) { mutableStateOf<String?>(null) }
+    var articleChecked by remember(site.url) { mutableStateOf(false) }
+    var manualRefresh by remember { mutableIntStateOf(0) }
+    var maskVisible by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val backdrop = rememberLayerBackdrop()
+    val dark = isSystemInDarkTheme()
+    LaunchedEffect(site.url) {
+        articleName = try {
+            HaloApi.posts(site.url, cookie, 1, 1, published = true)
+                .second.firstOrNull()?.name
+                ?: HaloApi.posts(site.url, cookie, 1, 1)
+                    .second.firstOrNull()?.name
+        } catch (e: Exception) { null }
+        articleChecked = true
+    }
+    LaunchedEffect(maskVisible, mode, device, reloadToken, manualRefresh) {
+        if (maskVisible) {
+            kotlinx.coroutines.delay(15000)
+            maskVisible = false
+        }
+    }
+    val url = when {
+        mode == "article" && articleName != null ->
+            site.url.trimEnd('/') + "/preview/posts/" + articleName
+        else -> site.url.trimEnd('/') + "/"
+    }
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        Box(Modifier.fillMaxSize().layerBackdrop(backdrop)
+            .background(Brush.verticalGradient(listOf(
+                MaterialTheme.colorScheme.background,
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                MaterialTheme.colorScheme.background))))
+        Column(Modifier.fillMaxSize().statusBarsPadding().padding(top = 112.dp)) {
+            if (mode == "article" && articleChecked && articleName == null) {
+                Column(Modifier.fillMaxSize().padding(40.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center) {
+                    Icon(Icons.Outlined.Article, null, Modifier.size(48.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(14.dp))
+                    Text("博客里还没有文章", fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("先发一篇文章，这里就能预览文章页的样子；首页预览不受影响。",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
+                BoxWithConstraints(Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)) {
+                    val deviceWidth = when (device) {
+                        "desktop" -> 1280; "tablet" -> 834; else -> 390
+                    }
+                    val initialScale = maxWidth.value / deviceWidth
+                    androidx.compose.runtime.key(mode, device, url, reloadToken,
+                        manualRefresh) {
+                        androidx.compose.ui.viewinterop.AndroidView(
+                            factory = { ctx ->
+                                android.webkit.WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.useWideViewPort = true
+                                    settings.loadWithOverviewMode = true
+                                    settings.setSupportZoom(true)
+                                    settings.builtInZoomControls = true
+                                    settings.displayZoomControls = false
+                                    settings.textZoom = 100
+                                    setInitialScale(0)
+                                    settings.userAgentString = webPreviewUa(device)
+                                    val cm = android.webkit.CookieManager
+                                        .getInstance()
+                                    cm.setAcceptCookie(true)
+                                    cm.setAcceptThirdPartyCookies(this, true)
+                                    cookie.split(";").map { it.trim() }
+                                        .filter { it.contains("=") }
+                                        .forEach { pair ->
+                                            cm.setCookie(site.url, "$pair; Path=/")
+                                        }
+                                    cm.flush()
+                                    setBackgroundColor(
+                                        android.graphics.Color.TRANSPARENT)
+                                    // Same device-width viewport forcing as
+                                    // article web preview: WebView stays
+                                    // screen-sized, layout width comes from
+                                    // viewport meta + initial-scale.
+                                    val fixJs =
+                                        "(function(){var m=document.querySelector('meta[name=viewport]');" +
+                                        "if(!m){m=document.createElement('meta');m.name='viewport';" +
+                                        "document.head.appendChild(m);}" +
+                                        "m.setAttribute('content','width=$deviceWidth,initial-scale=$initialScale," +
+                                        "minimum-scale=0.1,maximum-scale=5,user-scalable=yes');" +
+                                        "var st=document.getElementById('halo-preview-fix');" +
+                                        "if(!st){st=document.createElement('style');" +
+                                        "st.id='halo-preview-fix';document.head.appendChild(st);}" +
+                                        "st.textContent='.wow{visibility:visible!important;" +
+                                        "opacity:1!important;transform:none!important}';" +
+                                        "window.dispatchEvent(new Event('resize'));})();"
+                                    webViewClient =
+                                        object : android.webkit.WebViewClient() {
+                                            override fun onPageStarted(
+                                                view: android.webkit.WebView?,
+                                                u: String?,
+                                                favicon: android.graphics.Bitmap?) {
+                                                maskVisible = true
+                                                view?.evaluateJavascript(fixJs, null)
+                                            }
+                                            override fun onReceivedError(
+                                                view: android.webkit.WebView?,
+                                                request: android.webkit.WebResourceRequest?,
+                                                err: android.webkit.WebResourceError?) {
+                                                if (request?.isForMainFrame == true) {
+                                                    maskVisible = false
+                                                    error = "预览加载失败：" +
+                                                        (err?.description?.toString()
+                                                            ?: "网络错误")
+                                                }
+                                            }
+                                            override fun onPageFinished(
+                                                view: android.webkit.WebView?,
+                                                u: String?) {
+                                                view?.evaluateJavascript(fixJs, null)
+                                                // Let theme loader/cover settle
+                                                // under the mask, then reveal.
+                                                postDelayed({ maskVisible = false }, 1200)
+                                            }
+                                        }
+                                    clearCache(true)
+                                    loadUrl(url + (if ("?" in url) "&" else "?") +
+                                        "_halo_preview=" +
+                                        System.currentTimeMillis(),
+                                        mapOf("Cookie" to cookie))
+                                }
+                            },
+                            update = { },
+                            modifier = Modifier.fillMaxSize())
+                    }
+                    if (error != null) {
+                        Column(Modifier.fillMaxSize().background(
+                            MaterialTheme.colorScheme.background.copy(alpha = 0.94f))
+                            .padding(32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center) {
+                            Text(error!!, fontSize = 15.sp,
+                                color = MaterialTheme.colorScheme.error)
+                            Spacer(Modifier.height(16.dp))
+                            Button(onClick = {
+                                error = null; maskVisible = true; manualRefresh++
+                            }, shape = RoundedCornerShape(14.dp)) { Text("重试") }
+                        }
+                    }
+                }
+            }
+        }
+        // Mask + loading capsule merged, body only (top controls never
+        // covered, so glass never flashes grey on reveal).
+        val maskAlpha by animateFloatAsState(
+            targetValue = if (maskVisible && error == null &&
+                !(mode == "article" && articleChecked && articleName == null))
+                1f else 0f,
+            animationSpec = androidx.compose.animation.core.tween(350),
+            label = "sitePreviewMask")
+        if (maskAlpha > 0.01f) {
+            Box(Modifier.fillMaxSize().statusBarsPadding()
+                .padding(top = 112.dp)
+                .graphicsLayer { alpha = maskAlpha }
+                .background(MaterialTheme.colorScheme.background)
+                .clickable(interactionSource =
+                    remember { androidx.compose.foundation.interaction
+                        .MutableInteractionSource() },
+                    indication = null) { },
+                contentAlignment = Alignment.Center) {
+                Box {
+                    Box(Modifier.matchParentSize()
+                        .liquidGlass(glassLevel, backdrop, CircleShape))
+                    Row(Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp),
+                            strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("正在加载预览", fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        // Top functional layer: back + 首页/文章 + refresh, then
+        // 桌面/平板/手机 device switch (老大: 主题预览也得三设备).
+        Column(Modifier.fillMaxWidth().statusBarsPadding()) {
+        Row(Modifier.fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(44.dp)
+                .liquidGlass(glassLevel, backdrop, RoundedCornerShape(22.dp))
+                .clickable { onClose() }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.ArrowBackIosNew, "返回", Modifier.size(20.dp))
+            }
+            Spacer(Modifier.weight(1f))
+            Row(Modifier.liquidGlass(glassLevel, backdrop, CircleShape)
+                .padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                listOf("home" to "首页", "article" to "文章").forEach { (v, label) ->
+                    val selected = mode == v
+                    Box(Modifier.height(44.dp).width(76.dp).clip(CircleShape)
+                        .background(if (selected)
+                            if (dark) Color(0xFF636366).copy(alpha = 0.55f)
+                            else Color.White.copy(alpha = 0.92f)
+                            else Color.Transparent)
+                        .selectable(selected = selected, role = Role.Tab) {
+                            if (mode != v) { maskVisible = true; error = null }
+                            mode = v
+                        }, contentAlignment = Alignment.Center) {
+                        Text(label, fontSize = 14.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold
+                                else FontWeight.Normal,
+                            color = MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Box(Modifier.size(44.dp)
+                .liquidGlass(glassLevel, backdrop, RoundedCornerShape(22.dp))
+                .clickable {
+                    error = null; maskVisible = true; manualRefresh++
+                }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Refresh, "刷新预览", Modifier.size(21.dp))
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(end = 12.dp),
+            horizontalArrangement = Arrangement.End) {
+            Row(Modifier.liquidGlass(glassLevel, backdrop, CircleShape)
+                .padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                listOf(
+                    Triple("desktop", "桌面", Icons.Outlined.DesktopWindows),
+                    Triple("tablet", "平板", Icons.Outlined.TabletMac),
+                    Triple("phone", "手机", Icons.Outlined.PhoneIphone)
+                ).forEach { (value, label, icon) ->
+                    val selected = device == value
+                    Row(Modifier.height(44.dp).clip(CircleShape)
+                        .background(if (selected)
+                            if (dark) Color(0xFF636366).copy(alpha = 0.55f)
+                            else Color.White.copy(alpha = 0.92f)
+                            else Color.Transparent)
+                        .selectable(selected = selected, role = Role.Tab) {
+                            if (device != value) {
+                                maskVisible = true; error = null
+                            }
+                            device = value
+                        }
+                        .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(icon, label, Modifier.size(18.dp),
+                            tint = if (selected)
+                                MaterialTheme.colorScheme.onSurface
+                                else MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.width(5.dp))
+                        Text(label, fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold
+                                else FontWeight.Normal,
+                            color = if (selected)
+                                MaterialTheme.colorScheme.onSurface
+                                else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        }
+        if (dirty) {
+            Box(Modifier.align(Alignment.BottomCenter)
+                .padding(bottom = 28.dp)
+                .liquidGlass(glassLevel, backdrop, RoundedCornerShape(28.dp))
+                .clickable(enabled = !saving) { onSave() }
+                .padding(horizontal = 28.dp, vertical = 15.dp),
+                contentAlignment = Alignment.Center) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (saving) {
+                        CircularProgressIndicator(Modifier.size(18.dp),
+                            strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("保存中…", fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold)
+                    } else {
+                        Icon(Icons.Filled.Check, null, Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("保存并刷新预览", fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary)
+                    }
                 }
             }
         }
